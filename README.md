@@ -1,0 +1,178 @@
+# sag2zh — SAG2 式中文多跳检索 PoC
+
+**embedding-free 的中文多跳证据检索**:BM25(全文倒排)+ 大模型裁判(JEV)+
+「段落 → 扩展词 → 新段落」在线扩展循环,全程**不训练、不建向量库、不做离线 embedding**,
+裁判用你自己的任意 OpenAI 兼容端点(本地化),检索侧全自托管在 DuckDB + duckdb-tantivy 持久索引上。
+
+## 项目是什么 / 为什么
+
+SAG2 论文([arXiv:2610.22588](https://arxiv.org/abs/2610.22588), *SAG2: Embedding-Free
+Multi-Hop Retrieval with BM25 and JEV*, Wu et al., Zleap AI)提出:多跳检索不一定要 embedding——
+用**词法索引(BM25)+ 裁判(JEV)在查询期做 passage→term→passage 关联扩展**,就能在
+MuSiQue / 2WikiMultiHopQA / HotpotQA 上拿到 R@10 86.62 / 97.43 / 99.00,且建索引零模型调用。
+官方实现基于 SQLite FTS5,面向英文语料。
+
+本仓库是它的**中文本地化 PoC**,回答一个问题:
+
+> 这套"无 embedding 多跳"配方,搬到中文(分词 + AND 语义 + 持久 DuckDB 索引)上还成立吗?
+
+与 SAG2 原版的对应与差异:
+
+| | SAG2 原版 | 本 PoC |
+|---|---|---|
+| 词法索引 | SQLite FTS5(内存/文件库) | DuckDB + duckdb-tantivy **持久 mmap 索引**(chinese/jieba,AND 语义) |
+| 裁判 JEV | 论文托管的 hosted JEV 端点 | **本地化:任意 OpenAI 兼容端点**(`JUDGE_BASE_URL` + `JUDGE_MODEL` 环境变量,默认留空) |
+| 扩展循环 | BM25→expansion_terms→retrieve→JEV,判分含 evidence 配对语义 | 结构相同;**判分简化为单候选 0~1 概率**(PoC 级简化) |
+| 语料 | MuSiQue 等英文基准 | 100 段合成中文语料(10 条多跳链 × 2-3 段 + 76 干扰段,10 个问题) |
+| 查询语义 | OR 合并(至多 80 token) | **AND**(jieba 分词后全词须同时出现)→ 必须配回退阶梯 |
+
+## 架构
+
+```
+data/corpus.json ── make_corpus.py 生成(100 docs:10 多跳链×2-3段 + 76 干扰)
+        │
+        ▼
+sag2zh.py build
+   duckdb: CREATE TABLE docs(doc_id, body)
+   tantivy_create_index('sag2zh','docs', id_column:='doc_id', text_column:='body',
+                        language:='chinese', path:='index/')
+   → 持久 mmap 索引(100 段重建 ~0.1s,查询 ~1ms),跨进程 tantivy_load_index 复用
+   → data/df_table.json(python-jieba 词 df,回退阶梯/TF-IDF 用)
+        │
+        ▼
+sag2zh.py search "<问题>"
+  hop0  回退阶梯 L0(原文)→L1(去停用词/单字)→L2(最稀有2词各查)→L3/L4
+        → tantivy AND top10 → JEV 裁判逐段判分(上下文空)
+  hop1  种子 = JEV>0 的 top2 未扩展段
+        扩展词 = 种子 jieba 分词 TF·IDF × (0.5+0.5·jev/max_jev)
+                 排除:查询词/停用词/单字/零df/df>N·10%
+        每词 tantivy 查询(变体:省市区去后缀、3字词加2字前缀)
+        → 排除已见 → round-robin ≤10 新候选 → JEV(上下文=上轮 top2 段)
+  hop2  同 hop1(最多 2 轮扩展)
+  终排  全池按 (-jev, -bm25, doc_id) → top5; 全程审计落盘 runs/<ts>/audit_*.jsonl
+        │
+        ▼
+eval.py [--quick]
+  每题 × {纯 BM25 top5 基线(同一回退阶梯), SAG2}
+  → Recall@5(证据级)/ 二跳找回率 / 裁判用量 / 降级标记
+  → runs/<ts>/results.{json,md}(断点续跑)
+```
+
+## 快速开始
+
+依赖:Python ≥ 3.10,`pip install duckdb jieba requests`;一个本地构建好的
+[tantivy](https://github.com/duckdb/duckdb-tantivy) 扩展(`tantivy.duckdb_extension`)。
+
+```bash
+cd sag2zh-release
+
+# 1) 生成语料(已有 data/corpus.json,可随时重生成)
+python3 make_corpus.py
+
+# 2) 配置检索侧:本地 tantivy 扩展路径(必设)
+export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension
+python3 sag2zh.py build            # 建 index/ 持久索引 + data/df_table.json
+
+# 3) 配置裁判(可选;不配置则 search 自动降级为纯 BM25,行为=baseline)
+export JUDGE_BASE_URL=http://<your-openai-compatible-endpoint>/v1   # 自动拼接 /chat/completions
+export JUDGE_MODEL=<model-name>                                     # 端点接受的任意模型
+python3 examples/smoke_judge.py    # 裁判冒烟:应打印 raw='0..1' 的数字
+
+# 4) 跑
+python3 sag2zh.py baseline "星澜科技总部所在省份位于我国哪个区域?"  # 纯 BM25 top5
+python3 sag2zh.py search   "星澜科技总部所在省份位于我国哪个区域?"  # 完整管道 + 审计
+python3 eval.py            # 全量 10 题(可断点续跑)
+python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
+```
+
+环境变量一览(默认值均为空/本地相对路径):
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `TANTIVY_EXT_PATH` | 无(必设) | 本地构建的 `tantivy.duckdb_extension` 路径 |
+| `JUDGE_BASE_URL` | 空 | OpenAI 兼容 base(如 `http://host:port/v1`);空→裁判不可用,search 降级纯 BM25 |
+| `JUDGE_MODEL` | 空 | 裁判模型名;空→同上 |
+| `SAG2ZH_INDEX_DIR` | `./index` | tantivy 持久索引目录(相对当前工作目录) |
+| `SAG2ZH_RUNS_DIR` | `./runs` | 审计/结果输出目录(相对当前工作目录) |
+| `SAG2ZH_CORPUS` | `data/corpus.json` | 语料路径 |
+| `SAG2ZH_DF` | `data/df_table.json` | 词 df 表路径 |
+
+`data/corpus.json` 可由 `make_corpus.py` 一键重生成;`data/df_table.json` 是
+`sag2zh.py build` 的副产物(缺失时自动从语料重算),两者都是生成物,改动语料后重跑
+`make_corpus.py && sag2zh.py build` 即可。
+
+其他例子:`examples/sanity_ext.py`(扩展 sanity:建索引/AND 查询/跨进程持久)、
+`examples/abtest_prompt_v1.py` / `v2.py`(裁判 prompt A/B 对照实验,选型的依据)。
+
+## 评测结果
+
+开发机上 10 题全量真跑(run `20261110-205235`,2026-11-10;裁判 109 次调用 / 0 错误 /
+无降级)。逐题审计 jsonl 与 `results.{json,md}` 属运行产物,本仓库不提交(`.gitignore`)。
+
+| qid | 问题 | 跳 | 基线 Recall@5 | SAG2 Recall@5 | SAG2 找回路径 |
+|---|---|---|---|---|---|
+| C1 | 星澜科技总部所在省份位于我国哪个区域? | 3 | 0.33 | **1.00** | 首跳→「杭州市→杭州」变体→「浙江省」 |
+| C2 | 云帆生物公司的创始人毕业于哪所大学? | 2 | 0.50 | **1.00** | 首跳→「陈默于→陈默」前缀变体 |
+| C3 | 青崖山所在的市有什么别称? | 2 | 1.00 | 1.00 | 初始直中 |
+| C4 | 银河轨道交通公司的创始人是哪里人? | 3 | 0.33 | **1.00** | 首跳→「刘毅于→刘毅」→「银川市/银川」 |
+| C5 | 青山新能源的主力车型在哪届车展上首次亮相? | 2 | 0.50 | **1.00** | 首跳→「山水/电动车」 |
+| C6 | 白塔食品集团的工厂所在城市以哪种名酒著称? | 2 | 0.50 | **1.00** | 首跳→「宜宾市→宜宾」 |
+| C7 | 蓝川药业研发中心所在的市位于哪个湖的南岸? | 2 | 0.50 | **1.00** | 首跳→「苏州市→苏州」 |
+| C8 | 乌镇影业的摄影棚基地所在地是哪类著名城市? | 2 | 0.50 | **1.00** | 首跳→「绍兴市/水乡」 |
+| C9 | 云梦互联网公司的数据中心位于哪个自治区? | 2 | 0.50 | **1.00** | 首跳→「乌鲁木齐市/新疆」 |
+| C10 | 天阙酒店旗舰店所在区旁的河流,是哪个省最大的河流? | 3 | 0.67 | 0.67 | 二跳段被裁判判 0(见边界③) |
+
+**汇总**:
+- Recall@5(证据级):基线 **0.533** → SAG2 **0.967**(增量 **+0.433**)
+- 二跳 gold 全体召回:基线 0.1538 → SAG2 **0.9231**
+- 二跳找回率(首跳∈初始 top10 的问题中):10/13 = **0.769**(仅算「∉初始 top10」的对:10/11 = **0.909**)
+- 裁判:109 calls,0 errors,avg 1.74s
+
+> 复现说明:裁判是**你配置的任何 OpenAI 兼容端点**,模型不同判分会有差异;
+> 上表数字来自开发机上的一个私有内网端点(不随仓库发布)。结论方向(扩展能找回
+> 纯 BM25 丢掉的二跳段)在 PoC 级语料上是稳健的,数字本身不要外推。
+
+## 诚实边界
+
+1. **AND 语义召回窄**:中文长查询原文直传几乎必 0 命中(实测 10/10),全靠回退阶梯
+   (L2=最稀有 2 词各查是启发式);查询词极多时阶梯也可能失败。
+2. **分词器不对齐**:索引侧 jieba-rs 与 Python 侧 jieba 词表不同(如 `陈默于` 粘连),
+   省市区去后缀 / 2 字前缀变体是**补丁不是根治**;根治需两侧统一分词器。
+3. **单候选裁判的冗余误判**:C10 的二跳段(滨江区→钱塘江)在上下文已含其余 gold 段时被判 0
+   ——单候选 JEV 没有 SAG2 原版的 evidence 配对语义,无法纠正"看似冗余实则必需"的桥段。
+4. **合成语料**:100 docs / 10 题,结论是 PoC 级(循环跑通 + 方向性收益),无统计显著性;
+   在真实中文基准(如 SAG-Benchmark 的数据集)上未验证。
+5. **裁判是运行时依赖**:端点挂 / 未配置 → 自动降级纯 BM25(=基线),无扩展收益,审计如实记录。
+6. **扩展未覆盖 SAG2 全部细节**:判分简化、OR→AND、frontier 取 JEV>0 的 top2 等均为 PoC 选择。
+
+## 仓库布局
+
+```
+sag2zh-release/
+  sag2zh.py               管道(build / baseline / search)+ 回退阶梯 + JEV 裁判 + Audit
+  make_corpus.py          语料生成(10 链手造 + 76 干扰)→ data/corpus.json
+  eval.py                 全量评测(断点续跑;--quick 单题冒烟)
+  data/
+    corpus.json           100 docs + 10 问题(gold/首跳/二跳标注)[生成物]
+    df_table.json         语料词 df 表 [build 副产物]
+  examples/
+    smoke_judge.py        裁判冒烟
+    sanity_ext.py         扩展 sanity(AND/持久/跨进程)
+    abtest_prompt_v1.py   多跳说明 vs 朴素(3 例)
+    abtest_prompt_v2.py   最终 prompt vs v1(6 例,含干扰)
+  LICENSE                 MIT (alitrack)
+  .gitignore              __pycache__/ runs/ index/ *.duckdb
+```
+
+## 致谢与引用
+
+- SAG2 论文:Wu, Y. et al. *SAG2: Embedding-Free Multi-Hop Retrieval with BM25 and JEV*.
+  arXiv:2610.22588, 2026.
+- 官方实现与基准仓库:[SAG-Benchmark](https://github.com/Zleap-AI/SAG-Benchmark)
+  (本 PoC 的 `search_sag2` 结构对齐其 `sag2/scripts/sag2.py`)。
+- 检索基础设施:duckdb + [duckdb-tantivy](https://github.com/duckdb/duckdb-tantivy)
+  (中文分词 jieba-rs)、[jieba](https://github.com/fxsjy/jieba)(Python 侧)。
+
+## License
+
+MIT,见 [LICENSE](LICENSE)。

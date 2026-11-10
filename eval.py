@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""全量评测:10 个问题 × {纯 BM25 top5 基线, SAG2 PoC}。
+
+选项:
+  --quick  只跑第一题 C1(端到端冒烟; 裁判未配置时验证降级路径)
+
+指标:
+- Recall@5(证据级) = avg_q |gold_q ∩ top5_q| / |gold_q|
+- 二跳找回率 = 在「首跳∈初始top10」的问题中, 二跳 gold 文档
+  满足 (∈SAG2终榜top5 且 ∉初始top10) 的对数 / 该集合的二跳 gold 对总数
+- 裁判用量/降级计数(如实标注)
+
+产物: runs/<ts>/results.json + results.md(可断点续跑: 重跑自动跳过已完成 qid)
+"""
+import argparse
+import json
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sag2zh as S  # noqa: E402
+
+
+def recall5(gold, top5):
+    g = set(gold)
+    return len(g & set(top5)) / len(g)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quick", action="store_true",
+                    help="只跑第一题 C1(端到端冒烟)")
+    args = ap.parse_args()
+
+    corpus = S.load_corpus()
+    df = json.loads(S.DF_PATH.read_text())
+    texts = S.doc_by_id(corpus)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_dir = S.RUNS_DIR / ts
+    run_dir.mkdir(parents=True, exist_ok=True)
+    results = run_dir / "results.json"
+
+    done = {}
+    if results.exists():  # 断点续跑
+        done = {r["qid"]: r for r in json.loads(
+            results.read_text())["per_question"]}
+
+    total_judge_calls = 0
+    total_judge_errors = 0
+    latencies = []
+
+    judge_configured = bool(S.JUDGE_BASE_URL and S.JUDGE_MODEL)
+    if not judge_configured:
+        print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: SAG2 侧全部降级纯 BM25(无扩展)。",
+              file=sys.stderr)
+    questions = corpus["questions"]
+    if args.quick:
+        questions = [q for q in questions if q["qid"] == "C1"]
+    for q in questions:
+        qid = q["qid"]
+        if qid in done:
+            r = done[qid]
+            total_judge_calls += r["judge_calls"]
+            total_judge_errors += r["judge_errors"]
+            latencies.extend(r.get("judge_latencies", []))
+            continue
+
+        audit = S.Audit(run_dir / f"audit_{qid}.jsonl",
+                        {"mode": "eval", "question": q["question"], "qid": qid})
+
+        # ---- 基线: 纯 BM25(同一回退阶梯, 无裁判/扩展)
+        con = S.connect_db()
+        bhits, bladder = S.ladder_search(con, q["question"], df,
+                                         len(corpus["docs"]), audit)
+        audit.emit("baseline_final",
+                   top5=[h[0] for h in bhits[:5]],
+                   top10=[h[0] for h in bhits[:10]])
+        con.close()
+        b_top5 = [h[0] for h in bhits[:5]]
+
+        # ---- SAG2(未配置裁判 → judge=None → run_sag2 内部自动降级纯 BM25 并记审计)
+        judge = S.Judge() if judge_configured else None
+        t0 = time.time()
+        sres = S.run_sag2(q["question"], qid, corpus, df, audit, judge)
+        elapsed = time.time() - t0
+        audit.emit("judge_usage", calls=judge.calls, errors=judge.errors,
+                   avg_latency_s=round(
+                       sum(judge.latencies) / max(1, len(judge.latencies)), 3),
+                   latencies=[round(x, 3) for x in judge.latencies])
+        audit.close()
+
+        total_judge_calls += judge.calls
+        total_judge_errors += judge.errors
+        latencies.extend(judge.latencies)
+
+        rec = {
+            "qid": qid, "question": q["question"], "hops": q["hops"],
+            "gold": q["gold"], "first_hop": q["first_hop"],
+            "second_hop_gold": q["second_hop_gold"],
+            "baseline_top5": b_top5,
+            "baseline_top5_texts": [texts[i] for i in b_top5],
+            "sag2_top5": sres["final_top5"],
+            "sag2_top5_texts": [texts[i] for i in sres["final_top5"]],
+            "sag2_initial_top10": sres["initial_top10"],
+            "sag2_degraded": sres["degraded"],
+            "judge_calls": judge.calls, "judge_errors": judge.errors,
+            "judge_latencies": [round(x, 3) for x in judge.latencies],
+            "recall5_baseline": recall5(q["gold"], b_top5),
+            "recall5_sag2": recall5(q["gold"], sres["final_top5"]),
+            "elapsed_s": round(elapsed, 1),
+            "audit": str(audit.path),
+        }
+        # 二跳找回(仅首跳命中初始 top10 的问题计入分母)
+        first_ok = set(q["first_hop"]) & set(sres["initial_top10"])
+        pairs = [(d, d in set(sres["final_top5"]) and d not in set(sres["initial_top10"]))
+                 for d in q["second_hop_gold"]]
+        rec["first_hop_in_initial_top10"] = bool(first_ok)
+        rec["second_hop_pairs"] = pairs
+        done[qid] = rec
+
+        json.dump({"as_of": datetime.now().isoformat(), "per_question":
+                   list(done.values())},
+                  open(results, "w", encoding="utf-8"),
+                  ensure_ascii=False, indent=1)
+        print(f"[{qid}] rec base={rec['recall5_baseline']:.2f} "
+              f"sag2={rec['recall5_sag2']:.2f} calls={judge.calls} "
+              f"degraded={rec['sag2_degraded']} {rec['elapsed_s']}s", flush=True)
+
+    # ---------------- 汇总
+    ps = list(done.values())
+    n = len(ps)
+    avg_rec_base = sum(p["recall5_baseline"] for p in ps) / n
+    avg_rec_sag2 = sum(p["recall5_sag2"] for p in ps) / n
+
+    # 二跳找回率
+    ok_pairs, ok_rec = [], []
+    for p in ps:
+        if not p["first_hop_in_initial_top10"]:
+            continue
+        for d, recovered in p["second_hop_pairs"]:
+            ok_pairs.append(d)
+            ok_rec.append(recovered)
+    hop2_ratio = (sum(ok_rec) / len(ok_pairs)) if ok_pairs else None
+    # 参考: 基线对二跳 gold 的召回(全体问题)
+    base_hop2_hit, base_hop2_tot = 0, 0
+    for p in ps:
+        for d in p["second_hop_gold"]:
+            base_hop2_tot += 1
+            if d in set(p["baseline_top5"]):
+                base_hop2_hit += 1
+    # SAG2 终榜对二跳 gold 的召回(全体问题)
+    sag2_hop2_hit, sag2_hop2_tot = 0, 0
+    for p in ps:
+        for d in p["second_hop_gold"]:
+            sag2_hop2_tot += 1
+            if d in set(p["sag2_top5"]):
+                sag2_hop2_hit += 1
+
+    summary = {
+        "n_questions": n,
+        "recall5_evidence_baseline": round(avg_rec_base, 4),
+        "recall5_evidence_sag2": round(avg_rec_sag2, 4),
+        "delta": round(avg_rec_sag2 - avg_rec_base, 4),
+        "hop2": {
+            "first_hop_hit_initial_top10": sum(
+                1 for p in ps if p["first_hop_in_initial_top10"]),
+            "pairs_total": len(ok_pairs),
+            "pairs_recovered_by_expansion": sum(ok_rec),
+            "ratio": round(hop2_ratio, 4) if hop2_ratio is not None else None,
+            "baseline_top5_second_hop_recall": round(
+                base_hop2_hit / base_hop2_tot, 4) if base_hop2_tot else None,
+            "sag2_final_second_hop_recall": round(
+                sag2_hop2_hit / sag2_hop2_tot, 4) if sag2_hop2_tot else None,
+        },
+        "judge": {
+            "calls": total_judge_calls, "errors": total_judge_errors,
+            "avg_latency_s": round(sum(latencies) / max(1, len(latencies)), 3),
+            "degraded_questions": [p["qid"] for p in ps if p["sag2_degraded"]],
+        },
+        "run_dir": str(run_dir),
+    }
+    json.dump({"summary": summary, "per_question": ps},
+              open(results, "w", encoding="utf-8"),
+              ensure_ascii=False, indent=1)
+
+    # results.md
+    lines = ["# 评测结果(SAG2 PoC vs 纯 BM25)", "",
+             f"- run: `{run_dir}`",
+             f"- 问题数: {n} | 裁判调用: {total_judge_calls} | 裁判错误: {total_judge_errors} | "
+             f"平均延迟: {summary['judge']['avg_latency_s']}s | "
+             f"降级问题: {summary['judge']['degraded_questions'] or '无'}", "",
+             "| qid | 问题 | 跳数 | gold | 基线 top5 | 基线 Recall@5 | SAG2 top5 | SAG2 Recall@5 |",
+             "|---|---|---|---|---|---|---|---|"]
+    for p in ps:
+        lines.append(
+            f"| {p['qid']} | {p['question']} | {p['hops']} | {p['gold']} "
+            f"| {p['baseline_top5']} | {p['recall5_baseline']:.2f} "
+            f"| {p['sag2_top5']} | {p['recall5_sag2']:.2f} |")
+    lines += ["",
+              f"**Recall@5(证据级)**: 基线 {avg_rec_base:.3f} → SAG2 {avg_rec_sag2:.3f}"
+              f"(增量 {avg_rec_sag2 - avg_rec_base:+.3f})",
+              f"**二跳找回率(首跳命中后)**: {sum(ok_rec)}/{len(ok_pairs)} = "
+              f"{summary['hop2']['ratio']}",
+              f"二跳 gold 全体召回: 基线 {summary['hop2']['baseline_top5_second_hop_recall']} "
+              f"→ SAG2 {summary['hop2']['sag2_final_second_hop_recall']}"]
+    (run_dir / "results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n" + "\n".join(lines[-4:]))
+    print(f"\nresults: {results}")
+
+
+if __name__ == "__main__":
+    main()
