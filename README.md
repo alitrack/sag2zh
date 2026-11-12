@@ -170,7 +170,7 @@ sag2zh-release/
   arXiv:2610.22588, 2026.
 - 官方实现与基准仓库:[SAG-Benchmark](https://github.com/Zleap-AI/SAG-Benchmark)
   (本 PoC 的 `search_sag2` 结构对齐其 `sag2/scripts/sag2.py`)。
-- 检索基础设施:duckdb + [duckdb-tantivy](https://github.com/duckdb/duckdb-tantivy)
+- 检索基础设施:duckdb + [duckdb-tantivy](https://github.com/alitrack/duckdb-tantivy)
   (中文分词 jieba-rs)、[jieba](https://github.com/fxsjy/jieba)(Python 侧)。
 
 ## License
