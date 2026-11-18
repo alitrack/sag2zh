@@ -1,0 +1,779 @@
+#!/usr/bin/env python3
+"""sagwiki — 复刻 SAG-Wiki 的本地知识库引擎(DuckDB + duckdb-tantivy v0.3.0 持久索引, 零 embedding)。
+
+对标 SAG-Wiki(sag2zh 引擎的产品化): 加文件夹→本地索引(零 LLM, 毫秒级)→
+  search  快速搜索: BM25 回退阶梯(零 LLM)
+  deep    深度搜索: SAG2 多跳(扩展词 + JEV 裁判, 需 LLM 端点)
+  ask     Q&A: 检索→LLM 作答, 带 [n] 引文(path+offset 可定位原文)
+  serve   HTTP API(agent/远端共享同一索引)
+  remote  瘦客户端(本机无 tantivy 扩展时, 访问远端 serve)
+  info    库状态
+
+用法:
+  export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension   # 本地构建的扩展(必设)
+  python3 sagwiki.py build <kb_dir> <source_folder> [--ext .md,.txt,.html,.htm,.py]
+  python3 sagwiki.py info <kb_dir>
+  python3 sagwiki.py search <kb_dir> "查询" [--k 5] [--json]
+  python3 sagwiki.py deep   <kb_dir> "查询" [--k 5]
+  python3 sagwiki.py ask    <kb_dir> "问题" [--k 6]
+  python3 sagwiki.py serve  <kb_dir> --port 8770
+  python3 sagwiki.py remote http://host:port search "查询"
+
+LLM 端点(OpenAI 兼容, 可空; deep 无端点自动降级为纯 BM25):
+  JUDGE_BASE_URL  http://<host>:<port>/v1   (深度搜索的 JEV 裁判)
+  JUDGE_MODEL     模型名
+  ASK_BASE_URL / ASK_MODEL                   (ask 的答案模型; 默认同 JUDGE)
+
+库结构(<kb_dir>/): wiki.duckdb(chunks+terms) / index/wiki(tantivy 持久目录) / manifest.json(增量)
+"""
+import argparse
+import hashlib
+import html as _html
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+
+import duckdb
+import jieba
+import requests
+
+# jieba 的 Prefix dict 提示打到 stderr, 不污染 stdout(JSON 模式)
+import logging
+jieba.setLogLevel(logging.ERROR)
+
+# ---------------------------------------------------------------- 配置
+EXT_PATH = os.environ.get("TANTIVY_EXT_PATH", "").strip()
+JUDGE_BASE_URL = os.environ.get("JUDGE_BASE_URL", "").strip()
+JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "").strip()
+JUDGE_URL = f"{JUDGE_BASE_URL.rstrip('/')}/chat/completions" if JUDGE_BASE_URL else ""
+ASK_BASE_URL = os.environ.get("ASK_BASE_URL", JUDGE_BASE_URL).strip()
+ASK_MODEL = os.environ.get("ASK_MODEL", JUDGE_MODEL or "Qwen3.8-Flash-Next-Sushi-2.6bpw").strip()
+ASK_URL = f"{ASK_BASE_URL.rstrip('/')}/chat/completions" if ASK_BASE_URL else ""
+
+INDEX_NAME = "wiki"
+CHUNK_TARGET = 400        # 目标块长(字符)
+CHUNK_MAX = 1000          # 硬切上限
+CHUNK_MIN = 40
+INITIAL_TOP_K = 10
+EXPAND_MAX_TERMS = 5
+EXPAND_MAX_NEW = 10
+EXPAND_ROUNDS = 2
+SEED_K = 2
+CONTEXT_K = 2
+JUDGE_WORKERS = 4
+DF_CAP_RATIO = 0.1
+PREFIX_VARIANT = True
+MAX_FILE_BYTES = 2_000_000
+DEFAULT_EXTS = [".md", ".txt", ".html", ".htm", ".markdown"]
+
+STOP = set("""
+的 了 是 在 和 与 及 或 等 为 被 把 从 到 向 对 着 就 都 而 也 很 太 最 吗 呢 吧 啊 哦 嗯
+哪 哪些 哪个 哪种 什么 哪里 哪儿 怎么 怎样 如何 为什么 为何 啥 由于 关于 作为 通过 按照
+根据 位于 属于 所在 开 由 于 内 中 里 旁 上 下 有 没有 可以 能够 将 这 那 这个 那个
+一个 一种 一座 一家 哪类 哪届 我国 哪条 所以 如果 虽然 但是 然后 因为 目前 现在 最近
+曾经 已经 一直 非常 比较 更加 更多 其他 一些 以及 人 所 届 类 条 种 名 位 张 支 块 边 外
+""" .split())
+
+JUDGE_SYS = ("你是证据判决器。只输出一个 0 到 1 之间的概率数字,"
+             "表示候选段落是否为回答问题所必需的证据。不要输出其他任何文字。")
+ASK_SYS = ("你是本地知识库问答引擎。只依据下方编号证据段回答问题;"
+           "引用处标注 [n] 对应证据编号; 证据不足时明确说明, 不要用外部知识补全。")
+
+
+def _kb_paths(kb_dir: str) -> dict:
+    kb = Path(kb_dir).expanduser().resolve()
+    return {"kb": kb, "db": kb / "wiki.duckdb",
+            "index_dir": kb / "index" / INDEX_NAME,
+            "manifest": kb / "manifest.json",
+            "runs": kb / "runs"}
+
+
+def die(msg: str):
+    print(f"ERROR: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def jieba_tokens(s: str) -> list[str]:
+    out = []
+    for t in jieba.cut(s):
+        t = t.strip().lower()
+        if t and re.search(r"[\w\u4e00-\u9fff]", t):
+            out.append(t)
+    return out
+
+
+# ---------------------------------------------------------------- 摄入
+_RE_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_RE_MD_FENCE_MARK = re.compile(r"^```.*$", re.M)
+_RE_HTML_BLOCK = re.compile(r"<(script|style|nav|footer|head)[^>]*>.*?</\1>", re.I | re.S)
+_RE_HTML_TAG = re.compile(r"<[^>]+>")
+_RE_WS = re.compile(r"\n{3,}")
+
+
+def extract_text(path: Path, ext: str) -> str:
+    raw = path.read_text(encoding="utf-8", errors="ignore")
+    if ext in (".html", ".htm"):
+        raw = _RE_HTML_BLOCK.sub(" ", raw)
+        raw = _RE_HTML_TAG.sub(" ", raw)
+        raw = _html.unescape(raw)
+    elif ext in (".md", ".markdown"):
+        raw = _RE_MD_FENCE_MARK.sub("", raw)
+        raw = _RE_MD_LINK.sub(lambda m: m.group(1), raw)
+        raw = re.sub(r"^#{1,6}\s*", "", raw, flags=re.M)
+        raw = re.sub(r"[*_`|>]+", "", raw)
+    raw = raw.replace("\r", "")
+    raw = _RE_WS.sub("\n\n", raw)
+    return raw.strip()
+
+
+def chunk_text(text: str) -> list[str]:
+    """段落→句子累积切块(目标 CHUNK_TARGET, 硬切 CHUNK_MAX)。"""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    chunks: list[str] = []
+    buf = ""
+    for p in paras:
+        if len(p) > CHUNK_MAX:
+            # 巨型段: 按句子硬切
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            sent, cur = [], ""
+            for s in re.split(r"(?<=[。！？!?；;])", p):
+                if len(cur) + len(s) > CHUNK_MAX and cur:
+                    sent.append(cur)
+                    cur = s
+                else:
+                    cur += s
+            if cur:
+                sent.append(cur)
+            chunks.extend([s.strip() for s in sent if s.strip()])
+            continue
+        if len(buf) + len(p) + 1 > CHUNK_TARGET and buf:
+            chunks.append(buf)
+            buf = p
+        else:
+            buf = f"{buf}\n{p}" if buf else p
+    if buf:
+        chunks.append(buf)
+    return [c for c in chunks if len(c) >= CHUNK_MIN]
+
+
+def scan_source(src: Path, exts: list[str]) -> dict[str, str]:
+    """返回 {相对路径: 全文}。"""
+    out = {}
+    for f in sorted(src.rglob("*")):
+        if not f.is_file() or f.suffix.lower() not in exts:
+            continue
+        if f.stat().st_size > MAX_FILE_BYTES:
+            continue
+        if any(part.startswith(".") or part == "__pycache__" for part in f.parts):
+            continue
+        rel = str(f.relative_to(src))
+        try:
+            txt = extract_text(f, f.suffix.lower())
+        except Exception:
+            continue
+        if txt:
+            out[rel] = txt
+    return out
+
+
+def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
+    P = _kb_paths(kb_dir)
+    if not EXT_PATH:
+        die("TANTIVY_EXT_PATH 未设置")
+    P["kb"].mkdir(parents=True, exist_ok=True)
+    src = Path(src_dir).expanduser().resolve()
+    if not src.is_dir():
+        die(f"源目录不存在: {src}")
+    exts = exts or DEFAULT_EXTS
+    t0 = time.time()
+
+    files = scan_source(src, exts)
+    new_hashes = {rel: hashlib.sha1(t.encode("utf-8")).hexdigest() for rel, t in files.items()}
+    manifest = json.loads(P["manifest"].read_text()) if P["manifest"].exists() else {"files": {}}
+    old = manifest.get("files", {})
+    added = sorted(set(new_hashes) - set(old))
+    changed = sorted(k for k in set(new_hashes) & set(old) if old[k] != new_hashes[k])
+    removed = sorted(set(old) - set(new_hashes))
+
+    con = duckdb.connect(str(P["db"]), config={"allow_unsigned_extensions": "true"})
+    con.execute("CREATE TABLE IF NOT EXISTS chunks(chunk_id INTEGER, path VARCHAR, "
+                "\"offset\" INTEGER, \"length\" INTEGER, body VARCHAR)")
+    con.execute("CREATE TABLE IF NOT EXISTS terms(term VARCHAR PRIMARY KEY, df INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS meta(key VARCHAR PRIMARY KEY, value VARCHAR)")
+    # 幂等: 本次要重建的(added/changed)与已删除(removed)的文件, 先清掉旧块
+    # (避免上次 build 中途失败留下的部分数据 → 重复块)
+    for g in removed + added + changed:
+        con.execute("DELETE FROM chunks WHERE path = ?", [g])
+    next_id = con.execute("SELECT coalesce(max(chunk_id),0)+1 FROM chunks").fetchone()[0]
+    for rel in added + changed:
+        for chunk, off in _chunks_with_offsets(files[rel]):
+            con.execute("INSERT INTO chunks VALUES (?,?,?,?,?)",
+                        [next_id, rel, off, len(chunk), chunk])
+            next_id += 1
+
+    # terms(df 表, chunk 粒度, jieba 分词)
+    con.execute("DELETE FROM terms")
+    n_chunks = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    df: dict[str, int] = {}
+    for (body,) in con.execute("SELECT body FROM chunks").fetchall():
+        for t in set(jieba_tokens(body)):
+            df[t] = df.get(t, 0) + 1
+    con.executemany("INSERT INTO terms VALUES (?,?)", list(df.items()))
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('n_chunks', ?)", [str(n_chunks)])
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('n_files', ?)", [str(len(new_hashes))])
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
+                [datetime.now().isoformat(timespec="seconds")])
+
+    # tantivy 持久索引(CREATE OR REPLACE 语义; 全量重建, 200ms/百万字符量级)
+    con.execute(f"LOAD '{EXT_PATH}'")
+    con.execute("CREATE OR REPLACE TABLE _docs AS SELECT chunk_id AS doc_id, body FROM chunks")
+    t1 = time.time()
+    r = con.execute(
+        f"SELECT * FROM tantivy_create_index('{INDEX_NAME}', '_docs', "
+        f"id_column:='doc_id', text_column:='body', language:='chinese', "
+        f"path:='{P['index_dir']}')").fetchall()
+    build_ms = (time.time() - t1) * 1000
+    n_terms = con.execute("SELECT count(*) FROM terms").fetchone()[0]
+    con.close()
+
+    manifest = {"files": new_hashes,
+                "stats": {"added": len(added), "changed": len(changed),
+                          "removed": len(removed), "n_chunks": n_chunks,
+                          "build_ms": round((time.time() - t0) * 1000, 1)}}
+    P["manifest"].write_text(json.dumps(manifest, ensure_ascii=False, indent=1))
+    return {"added": len(added), "changed": len(changed), "removed": len(removed),
+            "n_chunks": n_chunks, "n_files": len(new_hashes), "n_terms": n_terms,
+            "index": r, "build_ms": round(build_ms, 1),
+            "total_ms": round((time.time() - t0) * 1000, 1), "kb": str(P["kb"])}
+
+
+def _chunks_with_offsets(text: str) -> list[tuple[str, int]]:
+    """切块 + 每块在提取正文中的字符偏移(引文定位)。段落按 \n\n 正则定位。"""
+    out: list[tuple[str, int]] = []
+    for m in re.finditer(r"[^\n]+(?:\n(?!\n)[^\n]*)*", text):
+        raw = m.group(0)
+        ps = raw.strip()
+        off = m.start() + (len(raw) - len(raw.lstrip("\n ")))
+        if not ps:
+            continue
+        if len(ps) > CHUNK_MAX:
+            start, rest = off, ps
+            while rest:
+                piece = rest[:CHUNK_MAX]
+                cut = len(piece)
+                if len(piece) == CHUNK_MAX:
+                    last = None
+                    for mm in re.finditer(r"[。！？!?；;]", piece):
+                        last = mm
+                    if last and last.end() > CHUNK_MAX * 0.5:
+                        cut = last.end()
+                c = piece[:cut].strip()
+                if c:
+                    out.append((c, start + (len(piece[:cut]) - len(piece[:cut].lstrip()))))
+                start += cut
+                rest = rest[cut:]
+            continue
+        out.append((ps, off))
+    return [(c, o) for c, o in out if len(c) >= CHUNK_MIN]
+
+
+def ensure_index_loaded(kb_dir: str):
+    P = _kb_paths(kb_dir)
+    if not EXT_PATH:
+        die("TANTIVY_EXT_PATH 未设置")
+    # 注: 不能 read_only —— tantivy_load_index 会写 mmap 锁文件, RO 下会挂起
+    con = duckdb.connect(str(P["db"]),
+                         config={"allow_unsigned_extensions": "true"})
+    con.execute(f"LOAD '{EXT_PATH}'")
+    try:
+        con.execute(f"SELECT * FROM tantivy_load_index('{INDEX_NAME}', path := ?)",
+                    [str(P["index_dir"])])
+    except Exception as e:
+        if "conflict" not in str(e).lower() and "already registered" not in str(e).lower():
+            die(f"tantivy_load_index 失败(先 build?): {e}")
+    return con
+
+
+# ---------------------------------------------------------------- 回退阶梯
+def ladder_search(con, query: str, df: dict[str, int], n_docs: int):
+    tokens = jieba_tokens(query)
+    attempts = []
+
+    def q(tokens_seq) -> list[tuple[int, float]]:
+        s = " ".join(tokens_seq)
+        return con.execute(
+            f"SELECT doc_id, score FROM tantivy_search_index('{INDEX_NAME}', ?, top_k:=?)",
+            [s, 1000]).fetchall()
+
+    def level(label, toks, multi=False):
+        if multi:
+            merged: dict[int, float] = {}
+            for t in toks:
+                for did, sc in q([t]):
+                    if did not in merged or sc > merged[did]:
+                        merged[did] = sc
+            hits = sorted(merged.items(), key=lambda x: (-x[1], x[0]))
+        else:
+            hits = q(toks)
+        attempts.append({"level": label, "query": " ".join(toks), "hits": len(hits)})
+        return hits
+
+    hits = q([query])
+    attempts.append({"level": "L0", "query": query, "hits": len(hits)})
+    if hits:
+        return hits, attempts
+    l1 = [t for t in tokens if t not in STOP and len(t) > 1]
+    if l1 and l1 != tokens:
+        hits = level("L1", l1)
+        if hits:
+            return hits, attempts
+    # L2: 全部非停用内容词逐词检索(每词一次 mmap 查询; 短查询词数少, 成本可忽略)。
+    #     排序 = sumBM25 为主(相关性) + RRF 为 tie-break(召回覆盖)。
+    #     不用"最稀有 top2"——小语料下它会选到泛词(如"主要" df=5 盖过 "duckdb" df=160/337)。
+    withdf = [t for t in (l1 or tokens) if len(t) > 1 and 0 < df.get(t, 0) < n_docs]
+    rrf: dict[int, float] = {}
+    bsum: dict[int, float] = {}
+    per = []
+    for t in withdf:
+        ht = q([t])
+        per.append({"term": t, "hits": len(ht)})
+        for rk, (did, sc) in enumerate(ht, 1):
+            rrf[did] = rrf.get(did, 0.0) + 1.0 / (60 + rk)
+            bsum[did] = bsum.get(did, 0.0) + sc
+    hits = sorted(bsum.items(), key=lambda x: (-x[1], -rrf.get(x[0], 0.0), x[0]))
+    attempts.append({"level": "L2(sumBM25+RRF)", "query": " | ".join(withdf),
+                     "per_term": per})
+    if hits:
+        return hits, attempts
+    # L3: 最稀有单词(单点命中兜底)
+    if withdf:
+        hits = level("L3", [sorted(withdf, key=lambda t: df[t])[0]], multi=True)
+        if hits:
+            return hits, attempts
+    return [], attempts
+
+
+def _dedup_loc(results: list[dict]) -> list[dict]:
+    """同 (path, offset) 只保留首条(BM25 序), 防御重复块。"""
+    seen, out = set(), []
+    for r in results:
+        key = (r["path"], r["offset"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+def fast_search(kb_dir: str, query: str, k: int = 5, con=None) -> dict:
+    own = con is None
+    if own:
+        con = ensure_index_loaded(kb_dir)
+    try:
+        n_docs = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        df = dict(con.execute("SELECT term, df FROM terms").fetchall())
+        hits, ladder = ladder_search(con, query, df, n_docs)
+        top = []
+        for did, score in hits[:k]:
+            r = con.execute("SELECT chunk_id, path, \"offset\", \"length\", body FROM chunks "
+                            "WHERE chunk_id = ?", [did]).fetchone()
+            if r:
+                top.append({"doc_id": r[0], "score": round(float(score), 4),
+                            "path": r[1], "offset": r[2], "length": r[3],
+                            "text": r[4]})
+        return {"query": query, "mode": "fast(bm25-ladder)", "ladder": ladder,
+                "n_hits": len(hits), "results": _dedup_loc(top)}
+    finally:
+        if own:
+            con.close()
+
+
+# ---------------------------------------------------------------- 裁判 + 多跳
+class Judge:
+    def __init__(self, url: str, model: str):
+        self.url, self.model = url, model
+        self.calls = self.errors = 0
+        self.latencies = []
+
+    def score(self, question: str, passage: str, context: str = ""):
+        user = (f"问题:{question}\n\n"
+                "本题可能需要把多个段落依次串联(例如“A在X市”+“X市在Y省”)。"
+                "候选段落只要提供了问题本身尚未包含的新实体或新关系,"
+                "就是对推理链必需的。\n\n"
+                f"候选段落:{passage}")
+        if context:
+            user += f"\n\n已选上下文:{context}"
+        user += ("\n\n请判断:候选段落是否为回答该问题不可或缺的一环"
+                 "(包括“不能单独回答问题,但是衔接上下跳所必需”的情况)。")
+        last_err = ""
+        raw = ""
+        for attempt in (1, 2):
+            t0 = time.time()
+            try:
+                r = requests.post(self.url,
+                                  json={"model": self.model,
+                                        "messages": [{"role": "system", "content": JUDGE_SYS},
+                                                     {"role": "user", "content": user}],
+                                        "temperature": 0, "max_tokens": 8},
+                                  timeout=30, proxies={"http": None, "https": None})
+                r.raise_for_status()
+                raw = r.json()["choices"][0]["message"]["content"]
+                self.calls += 1
+                self.latencies.append(time.time() - t0)
+                m = re.search(r"0*(\d+(?:\.\d+)?|\.\d+)", raw.strip())
+                if m:
+                    return min(max(float(m.group(1)), 0.0), 1.0), raw, None
+                last_err = f"unparseable:{raw!r}"
+            except Exception as e:
+                self.errors += 1
+                last_err = f"{type(e).__name__}:{e}"
+                if attempt == 2:
+                    raise
+            if attempt == 2:
+                self.errors += 1
+                return 0.5, raw, last_err
+        return 0.5, raw, last_err
+
+
+def expansion_terms(query_tokens, seeds, df, n_docs):
+    max_jev = max([0.0, *(s["jev"] for s in seeds)])
+    qset = set(query_tokens)
+    ranked = {}
+    for s in seeds:
+        weight = 0.5 + 0.5 * (s["jev"] / max_jev if max_jev > 0 else 0.0)
+        tf_map = {}
+        for t in jieba_tokens(s["text"]):
+            tf_map[t] = tf_map.get(t, 0) + 1
+        for term, tf in tf_map.items():
+            if term in qset or term in STOP or len(term) == 1:
+                continue
+            d = df.get(term, 0)
+            if d == 0 or d == n_docs or d > n_docs * DF_CAP_RATIO:
+                continue
+            idf = math.log(1 + (n_docs - d + 0.5) / (d + 0.5))
+            score = (1 + math.log(tf)) * idf * weight
+            if term not in ranked or score > ranked[term]["score"]:
+                ranked[term] = {"term": term, "score": score, "tf": tf, "df": d}
+    return sorted(ranked.values(), key=lambda x: -x["score"])[:EXPAND_MAX_TERMS]
+
+
+def deep_search(kb_dir: str, question: str, k: int = 5) -> dict:
+    """SAG2 多跳: 阶梯 BM25 → JEV 判分 → 扩展词多跳 → 终排。无 LLM 端点降级纯 BM25。"""
+    con = ensure_index_loaded(kb_dir)
+    P = _kb_paths(kb_dir)
+    n_docs = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    df = dict(con.execute("SELECT term, df FROM terms").fetchall())
+    docmeta = {r[0]: (r[1], r[2]) for r in
+               con.execute("SELECT chunk_id, path, \"offset\" FROM chunks").fetchall()}
+    texts = {r[0]: r[1] for r in con.execute("SELECT chunk_id, body FROM chunks").fetchall()}
+    judge = Judge(JUDGE_URL, JUDGE_MODEL) if (JUDGE_URL and JUDGE_MODEL) else None
+    degraded = judge is None
+    run_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+    audit = P["runs"] / run_tag
+    audit.mkdir(parents=True, exist_ok=True)
+    af = open(audit / "audit.jsonl", "w", encoding="utf-8")
+
+    def emit(stage, **kw):
+        rec = {"ts": datetime.now().isoformat(timespec="milliseconds"), "stage": stage, **kw}
+        af.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        af.flush()
+
+    try:
+        hits, ladder = ladder_search(con, question, df, n_docs)
+        emit("initial", n_hits=len(hits), ladder=[a["level"] for a in ladder])
+        pool: dict[int, dict] = {}
+        for did, sc in hits[:INITIAL_TOP_K]:
+            pool[did] = {"id": did, "bm25": sc, "jev": None, "hop": 0, "exp_term": None}
+        seen = set(pool)
+
+        def final_rank():
+            allc = list(pool.values())
+            allc.sort(key=lambda c: (-(c["jev"] if c["jev"] is not None else -1),
+                                     -(c["bm25"] or 0), c["id"]))
+            return allc
+
+        if judge is None:
+            top = final_rank()[:k]
+            emit("degraded", reason="judge_unavailable", mode="pure_bm25")
+        else:
+            def score_pool(cands, context, stage):
+                def one(c):
+                    try:
+                        p, raw, err = judge.score(question, texts[c["id"]], context)
+                    except Exception as e:
+                        raise RuntimeError(f"judge_down:{e}")
+                    return c["id"], p, raw
+                out = {}
+                with ThreadPoolExecutor(max_workers=JUDGE_WORKERS) as ex:
+                    for did, p, raw in ex.map(one, cands):
+                        out[did] = p
+                emit("jev", n=len(out), round=stage,
+                     scores={str(did): p for did, p in out.items()})
+                return out
+
+            try:
+                scored = score_pool(list(pool.values()), "", "hop0")
+                for did, p in scored.items():
+                    pool[did]["jev"] = p
+                frontier_ids = [did for did, p in
+                                sorted(scored.items(), key=lambda x: (-x[1], x[0]))
+                                if p > 0][:SEED_K]
+                context_texts = [texts[i] for i in frontier_ids]
+                expanded = set()
+                for hop in range(1, EXPAND_ROUNDS + 1):
+                    frontier = [{**pool[i], "text": texts[i]}
+                                for i in frontier_ids if i not in expanded]
+                    if not frontier:
+                        break
+                    expanded.update(frontier_ids)
+                    terms = expansion_terms(jieba_tokens(question), frontier, df, n_docs)
+                    emit("expand_terms", hop=hop,
+                         terms=[t["term"] for t in terms])
+                    if not terms:
+                        break
+                    query_terms = []
+                    for t in terms:
+                        term = t["term"]
+                        query_terms.append(term)
+                        if len(term) >= 3 and term[-1] in "市区省县州" and term[:-1] not in STOP:
+                            query_terms.append(term[:-1])
+                        elif (PREFIX_VARIANT and len(term) == 3
+                              and all("\u4e00" <= c <= "\u9fff" for c in term)
+                              and term[:2] not in STOP):
+                            query_terms.append(term[:2])
+                    new = {}
+                    for s in query_terms:
+                        ht = con.execute(
+                            f"SELECT doc_id, score FROM "
+                            f"tantivy_search_index('{INDEX_NAME}', ?, top_k:=10)", [s]).fetchall()
+                        for did, sc in ht:
+                            if did not in seen and did not in new:
+                                new[did] = {"id": did, "bm25": sc, "jev": None,
+                                            "hop": hop, "exp_term": s}
+                    new_list = list(new.values())[:EXPAND_MAX_NEW]
+                    for c in new_list:
+                        pool[c["id"]] = c
+                        seen.add(c["id"])
+                    if not new_list:
+                        break
+                    context = "\n".join(context_texts)
+                    scored = score_pool(new_list, context, f"hop{hop}")
+                    for did, p in scored.items():
+                        pool[did]["jev"] = p
+                    frontier_ids = [did for did, p in
+                                    sorted(scored.items(), key=lambda x: (-x[1], x[0]))
+                                    if p > 0][:SEED_K]
+                    if not frontier_ids:
+                        break
+                    context_texts = [texts[i] for i in frontier_ids]
+            except RuntimeError as e:
+                emit("degraded", reason=str(e)[:200], mode="partial_bm25")
+                degraded = True
+        top = final_rank()[:k]
+        results = []
+        for c in top:
+            path, off = docmeta[c["id"]]
+            results.append({"doc_id": c["id"], "path": path, "offset": off,
+                            "jev": c["jev"], "bm25": round(c["bm25"], 4),
+                            "hop": c["hop"], "exp_term": c["exp_term"],
+                            "text": texts[c["id"]]})
+        results = _dedup_loc(results)
+        emit("final", top=[{"id": c["id"], "jev": c["jev"], "hop": c["hop"]} for c in top])
+        res = {"query": question, "mode": "deep(sag2)" if not degraded else "deep(degraded→bm25)",
+               "degraded": degraded, "results": results,
+               "judge": {"calls": judge.calls, "errors": judge.errors} if judge else None}
+        res["audit"] = str(audit / "audit.jsonl")
+        return res
+    finally:
+        af.close()
+        con.close()
+
+
+# ---------------------------------------------------------------- Q&A
+def ask(kb_dir: str, question: str, k: int = 6) -> dict:
+    if not (ASK_URL and ASK_MODEL):
+        die("ASK_BASE_URL/ASK_MODEL(或 JUDGE_*) 未设置, 无法作答")
+    recs = fast_search(kb_dir, question, k)
+    if not recs["results"]:
+        return {"question": question, "answer": "知识库中没有检索到相关证据。", "citations": []}
+    blocks = []
+    for i, r in enumerate(recs["results"], 1):
+        blocks.append(f"[{i}] ({r['path']}@{r['offset']})\n{r['text'][:1500]}")
+    user = f"证据段:\n\n" + "\n\n".join(blocks) + f"\n\n问题:{question}\n\n请回答(引用标注 [n])。"
+    r = requests.post(ASK_URL,
+                      json={"model": ASK_MODEL,
+                            "messages": [{"role": "system", "content": ASK_SYS},
+                                         {"role": "user", "content": user}],
+                            "temperature": 0.2, "max_tokens": 1200},
+                      timeout=180, proxies={"http": None, "https": None})
+    r.raise_for_status()
+    ans = (r.json().get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    return {"question": question, "answer": ans.strip(),
+            "citations": [{"n": i, "path": x["path"], "offset": x["offset"],
+                           "doc_id": x["doc_id"]}
+                          for i, x in enumerate(recs["results"], 1)],
+            "retrieval": {"mode": recs["mode"], "n_hits": recs["n_hits"]}}
+
+
+# ---------------------------------------------------------------- 输出
+def print_hits(res: dict, as_json: bool = False):
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        return
+    print(f"[{res['mode']}] query={res['query']}  hits={res.get('n_hits', '-')}")
+    for i, r in enumerate(res["results"], 1):
+        loc = f"{r['path']}@{r['offset']}"
+        extra = ""
+        if "jev" in r:
+            extra = f" jev={r['jev']}"
+            if r.get("hop"):
+                extra += f" hop{r['hop']}({r['exp_term']})"
+        print(f"  {i}. {loc}{extra}  [{r['text'][:120].replace(chr(10), ' ')}…]")
+
+
+def cmd_info(kb_dir: str):
+    P = _kb_paths(kb_dir)
+    if not P["db"].exists():
+        die(f"库不存在(先 build): {P['db']}")
+    con = duckdb.connect(str(P["db"]), read_only=True)
+    meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
+    out = {"kb": str(P["kb"]), "meta": meta,
+           "index_dir_exists": P["index_dir"].is_dir(),
+           "manifest": json.loads(P["manifest"].read_text())["stats"] if P["manifest"].exists() else None}
+    con.close()
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+
+
+# ---------------------------------------------------------------- serve / remote
+_SERVE = {}   # kb_dir -> {"con": conn} 进程内单连接复用(避免每请求新开连接+重复 load_index 锁竞争)
+
+
+def _serve_con(kb_dir: str):
+    key = str(Path(kb_dir).expanduser().resolve())
+    if key not in _SERVE:
+        con = ensure_index_loaded(kb_dir)
+        _SERVE[key] = {"con": con}
+    return _SERVE[key]["con"]
+
+
+def _serve_n_docs(kb_dir: str):
+    return _serve_con(kb_dir).execute("SELECT count(*) FROM chunks").fetchone()[0]
+
+
+def serve(kb_dir: str, port: int):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import urlparse, parse_qs
+    kb = kb_dir
+    # 单连接 + 单线程: DuckDB 连接非线程安全, tantivy 进程级 registry 也禁并发 load;
+    # 本地 KB 工具请求量小, 串行足够
+    shared = {"con": None, "meta": {}}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            try:
+                if shared["con"] is None:
+                    shared["con"] = ensure_index_loaded(kb)
+                    shared["meta"] = dict(
+                        shared["con"].execute("SELECT key, value FROM meta").fetchall())
+                if u.path == "/health":
+                    P = _kb_paths(kb)
+                    self._send(200, {"ok": True, **shared["meta"],
+                                     "index": P["index_dir"].is_dir()})
+                elif u.path in ("/search", "/query"):
+                    query = q.get("q", [""])[0].strip()
+                    if not query:
+                        self._send(400, {"error": "missing ?q="}); return
+                    self._send(200, fast_search(kb, query,
+                                                int(q.get("k", ["5"])[0]),
+                                                con=shared["con"]))
+                elif u.path == "/deep":
+                    query = q.get("q", [""])[0].strip()
+                    if not query:
+                        self._send(400, {"error": "missing ?q="}); return
+                    self._send(200, deep_search(kb, query, int(q.get("k", ["5"])[0])))
+                elif u.path == "/ask":
+                    query = q.get("q", [""])[0].strip()
+                    if not query:
+                        self._send(400, {"error": "missing ?q="}); return
+                    self._send(200, ask(kb, query, int(q.get("k", ["6"])[0])))
+                else:
+                    self._send(404, {"error": "not found"})
+            except Exception as e:
+                self._send(500, {"error": f"{type(e).__name__}: {e}"})
+
+    print(f"sagwiki listening http://0.0.0.0:{port}  kb={kb}", file=sys.stderr)
+    HTTPServer(("0.0.0.0", port), H).serve_forever()
+
+
+def remote(base: str, mode: str, query: str, k: int):
+    path = {"search": "/search", "deep": "/deep", "ask": "/ask"}[mode]
+    url = f"{base.rstrip('/')}{path}?q={requests.utils.quote(query)}&k={k}"
+    r = requests.get(url, timeout=300, proxies={"http": None, "https": None})
+    r.raise_for_status()
+    res = r.json()
+    print_hits(res) if mode != "ask" else (
+        print(res["answer"]),
+        [print(f"  [{c['n']}] {c['path']}@{c['offset']}") for c in res["citations"]])
+
+
+# ---------------------------------------------------------------- CLI
+def main():
+    ap = argparse.ArgumentParser(description="sagwiki — 本地知识库引擎(SAG-Wiki 复刻)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build"); b.add_argument("kb_dir"); b.add_argument("src_dir")
+    b.add_argument("--ext", default=",".join(DEFAULT_EXTS))
+    i = sub.add_parser("info"); i.add_argument("kb_dir")
+    for name, fn in (("search", fast_search), ("deep", deep_search), ("ask", ask)):
+        s = sub.add_parser(name); s.add_argument("kb_dir"); s.add_argument("query")
+        s.add_argument("--k", type=int, default=5); s.add_argument("--json", action="store_true")
+    sv = sub.add_parser("serve"); sv.add_argument("kb_dir"); sv.add_argument("--port", type=int, default=8770)
+    rm = sub.add_parser("remote"); rm.add_argument("server"); rm.add_argument("mode",
+                                        choices=["search", "deep", "ask"]); rm.add_argument("query")
+    rm.add_argument("--k", type=int, default=5)
+    a = ap.parse_args()
+
+    if a.cmd == "build":
+        exts = [e if e.startswith(".") else f".{e}" for e in a.ext.split(",")]
+        out = build(a.kb_dir, a.src_dir, exts)
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+    elif a.cmd == "info":
+        cmd_info(a.kb_dir)
+    elif a.cmd in ("search", "deep", "ask"):
+        res = {"search": fast_search, "deep": deep_search, "ask": ask}[a.cmd](a.kb_dir, a.query, a.k)
+        if a.cmd == "ask":
+            print(res["answer"])
+            for c in res["citations"]:
+                print(f"  [{c['n']}] {c['path']}@{c['offset']}")
+        else:
+            print_hits(res, a.json)
+    elif a.cmd == "serve":
+        serve(a.kb_dir, a.port)
+    elif a.cmd == "remote":
+        remote(a.server, a.mode, a.query, a.k)
+
+
+if __name__ == "__main__":
+    main()
