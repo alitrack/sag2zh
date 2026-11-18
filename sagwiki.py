@@ -469,9 +469,54 @@ def expansion_terms(query_tokens, seeds, df, n_docs):
     return sorted(ranked.values(), key=lambda x: -x["score"])[:EXPAND_MAX_TERMS]
 
 
+def split_subquestions(question: str) -> list[str]:
+    """复合问题拆子问题(2-4 段, 每段>=4 字符); 单主题问题不拆。"""
+    parts = [p.strip() for p in re.split(r"[，。；;,]", question) if p.strip()]
+    if 2 <= len(parts) <= 4 and all(len(p) >= 4 for p in parts):
+        return parts
+    return [question]
+
+
 def deep_search(kb_dir: str, question: str, k: int = 5) -> dict:
-    """SAG2 多跳: 阶梯 BM25 → JEV 判分 → 扩展词多跳 → 终排。无 LLM 端点降级纯 BM25。"""
-    con = ensure_index_loaded(kb_dir)
+    """SAG2 多跳: 阶梯 BM25 → JEV 判分 → 扩展词多跳 → 终排。
+    复合问题自动拆子问题, 各自独立多跳(frontier 互不污染), 子问题内 RRF 合排。
+    无 LLM 端点降级纯 BM25。"""
+    subs = split_subquestions(question)
+    if len(subs) == 1:
+        return _deep_single(kb_dir, question, k, con=None)
+    P = _kb_paths(kb_dir)
+    audit = P["runs"] / datetime.now().strftime("%Y%m%d-%H%M%S")
+    audit.mkdir(parents=True, exist_ok=True)
+    af = open(audit / "audit.jsonl", "w", encoding="utf-8")
+    af.write(json.dumps({"ts": datetime.now().isoformat(timespec="milliseconds"),
+                         "stage": "split", "subs": subs}, ensure_ascii=False) + "\n")
+    af.flush()
+    sub_results = []
+    rrf: dict[int, float] = {}
+    meta = {}
+    for si, s in enumerate(subs):
+        r = _deep_single(kb_dir, s, k, con=None)
+        sub_results.append(r)
+        for i, hit in enumerate(r["results"], 1):
+            rrf[hit["doc_id"]] = rrf.get(hit["doc_id"], 0.0) + 1.0 / (60 + i)
+            meta[hit["doc_id"]] = (hit, si, i)
+    merged = [meta[d][0] for d in sorted(rrf, key=lambda x: -rrf[x])][:k]
+    for m in merged:
+        m["sub_q"], m["sub_rank"] = subs[meta[m["doc_id"]][1]], meta[m["doc_id"]][2]
+    judge = next((r["judge"] for r in sub_results if r["judge"]), None)
+    res = {"query": question, "mode": "deep(sag2,subq)" if not judge or judge["errors"] == 0
+           else "deep(sag2,subq,partial)", "degraded": any(r["degraded"] for r in sub_results),
+           "sub_questions": subs, "results": merged, "judge": judge,
+           "audit": str(audit / "audit.jsonl")}
+    af.close()
+    return res
+
+
+def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
+    """单问题 SAG2 多跳(原 deep_search 主体)。con=None 时自开连接并负责关闭。"""
+    own = con is None
+    if con is None:
+        con = ensure_index_loaded(kb_dir)
     P = _kb_paths(kb_dir)
     n_docs = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
     df = dict(con.execute("SELECT term, df FROM terms").fetchall())
@@ -598,7 +643,8 @@ def deep_search(kb_dir: str, question: str, k: int = 5) -> dict:
         return res
     finally:
         af.close()
-        con.close()
+        if own:
+            con.close()
 
 
 # ---------------------------------------------------------------- 向量路 (hybrid)
