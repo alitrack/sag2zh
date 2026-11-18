@@ -56,6 +56,8 @@ JUDGE_URL = f"{JUDGE_BASE_URL.rstrip('/')}/chat/completions" if JUDGE_BASE_URL e
 ASK_BASE_URL = os.environ.get("ASK_BASE_URL", JUDGE_BASE_URL).strip()
 ASK_MODEL = os.environ.get("ASK_MODEL", JUDGE_MODEL or "Qwen3.8-Flash-Next-Sushi-2.6bpw").strip()
 ASK_URL = f"{ASK_BASE_URL.rstrip('/')}/chat/completions" if ASK_BASE_URL else ""
+EMB_URL = os.environ.get("EMB_BASE_URL", "").strip()   # 完整端点, 如 http://127.0.0.1:8767/v1/embeddings
+EMB_MODEL = os.environ.get("EMB_MODEL", "bge-m3").strip()
 
 INDEX_NAME = "wiki"
 CHUNK_TARGET = 400        # 目标块长(字符)
@@ -598,11 +600,93 @@ def deep_search(kb_dir: str, question: str, k: int = 5) -> dict:
         con.close()
 
 
+# ---------------------------------------------------------------- 向量路 (hybrid)
+def _embed(texts, url=None, model=None) -> list[list[float]]:
+    url = (url or EMB_URL).rstrip("/")
+    if not url:
+        die("EMB_BASE_URL 未设置(完整 embeddings 端点, 如 http://127.0.0.1:8767/v1/embeddings)")
+    r = requests.post(url, json={"model": model or EMB_MODEL,
+                                 "input": texts},
+                      timeout=300, proxies={"http": None, "https": None})
+    r.raise_for_status()
+    d = r.json()["data"]
+    d.sort(key=lambda x: x["index"])
+    return [x["embedding"] for x in d]
+
+
+def build_emb(kb_dir: str, url: str | None = None, batch: int = 64) -> dict:
+    """把库内 chunk 嵌入到 <kb_dir>/emb.duckdb (chunk_id, vector FLOAT[1024]); 增量幂等。"""
+    P = _kb_paths(kb_dir)
+    emb_db = P["kb"] / "emb.duckdb"
+    src = duckdb.connect(str(P["db"]), read_only=True,
+                         config={"allow_unsigned_extensions": "true"})
+    rows = src.execute("SELECT chunk_id, body FROM chunks ORDER BY chunk_id").fetchall()
+    src.close()
+    dst = duckdb.connect(str(emb_db))
+    dst.execute("CREATE TABLE IF NOT EXISTS emb(chunk_id INTEGER PRIMARY KEY, vector FLOAT[1024])")
+    done = {r[0] for r in dst.execute("SELECT chunk_id FROM emb").fetchall()}
+    pending = [(cid, body) for cid, body in rows if cid not in done]
+    t0 = time.time()
+    n_new = 0
+    for i in range(0, len(pending), batch):
+        b = pending[i:i+batch]
+        vecs = _embed([x[1][:8000] for x in b], url=url)
+        dst.executemany("INSERT OR REPLACE INTO emb VALUES (?, ?)", [(x[0], v) for x, v in zip(b, vecs)])
+        n_new += len(b)
+        if (i // batch) % 8 == 0:
+            el = time.time() - t0
+            rate = n_new / el if el else 0
+            print(f"  emb {i+n_new}/{len(pending)} rate={rate:.1f}/s "
+                  f"eta={(len(pending)-i-n_new)/rate/60 if rate else 0:.0f}min",
+                  file=sys.stderr, flush=True)
+    dst.execute("CHECKPOINT")
+    dst.close()
+    return {"embedded_new": n_new, "total": len(rows), "db": str(emb_db)}
+
+
+def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None) -> dict:
+    """BM25 top-2k ∪ 向量 top-k → RRF → top-k。benchmark 验证 4.47/5(笔记语料)。"""
+    P = _kb_paths(kb_dir)
+    emb_db = P["kb"] / "emb.duckdb"
+    if not emb_db.exists():
+        die(f"无向量库(先: python3 sagwiki.py emb {kb_dir}): {emb_db}")
+    recs = fast_search(kb_dir, query, k * 2, con=con)
+    bm25_ranks = {r["doc_id"]: i + 1 for i, r in enumerate(recs["results"][:k * 2])}
+    qv = _embed([query])[0]
+    dim = len(qv)
+    qlit = "[" + ",".join(repr(float(x)) for x in qv) + "]"
+    econ = duckdb.connect(str(emb_db), read_only=True)
+    vec_rows = econ.execute(
+        f"SELECT chunk_id, array_distance(vector, {qlit}::FLOAT[{dim}]) d "
+        f"FROM emb ORDER BY d LIMIT {k}").fetchall()
+    econ.close()
+    rrf: dict[int, float] = {}
+    for did, rk in bm25_ranks.items():
+        rrf[did] = rrf.get(did, 0.0) + 1.0 / (60 + rk)
+    for rk, (cid, _d) in enumerate(vec_rows, 1):
+        rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (60 + rk)
+    top_ids = [d for d, _ in sorted(rrf.items(), key=lambda x: (-x[1], x[0]))[:k]]
+    own = con is None
+    con2 = con or duckdb.connect(str(P["db"]),
+                                 config={"allow_unsigned_extensions": "true"})
+    results = []
+    for did in top_ids:
+        row = con2.execute("SELECT chunk_id, path, \"offset\", \"length\", body "
+                           "FROM chunks WHERE chunk_id=?", [did]).fetchone()
+        if row:
+            results.append({"doc_id": row[0], "score": None, "path": row[1],
+                            "offset": row[2], "length": row[3], "text": row[4]})
+    if own:
+        con2.close()
+    return {"query": query, "mode": "hybrid(bm25+vec-rrf)", "n_hits": len(bm25_ranks),
+            "results": results}
+
+
 # ---------------------------------------------------------------- Q&A
-def ask(kb_dir: str, question: str, k: int = 6) -> dict:
+def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False, con=None) -> dict:
     if not (ASK_URL and ASK_MODEL):
         die("ASK_BASE_URL/ASK_MODEL(或 JUDGE_*) 未设置, 无法作答")
-    recs = fast_search(kb_dir, question, k)
+    recs = hybrid_search(kb_dir, question, k, con=con) if hybrid else fast_search(kb_dir, question, k, con=con)
     if not recs["results"]:
         return {"question": question, "answer": "知识库中没有检索到相关证据。", "citations": []}
     blocks = []
@@ -706,6 +790,11 @@ def serve(kb_dir: str, port: int):
                     query = q.get("q", [""])[0].strip()
                     if not query:
                         self._send(400, {"error": "missing ?q="}); return
+                    if q.get("hybrid", ["0"])[0] in ("1", "true"):
+                        self._send(200, hybrid_search(kb, query,
+                                                      int(q.get("k", ["8"])[0]),
+                                                      con=shared["con"]))
+                        return
                     self._send(200, fast_search(kb, query,
                                                 int(q.get("k", ["5"])[0]),
                                                 con=shared["con"]))
@@ -718,7 +807,9 @@ def serve(kb_dir: str, port: int):
                     query = q.get("q", [""])[0].strip()
                     if not query:
                         self._send(400, {"error": "missing ?q="}); return
-                    self._send(200, ask(kb, query, int(q.get("k", ["6"])[0])))
+                    self._send(200, ask(kb, query, int(q.get("k", ["6"])[0]),
+                                        hybrid=q.get("hybrid", ["0"])[0] in ("1", "true"),
+                                        con=shared["con"]))
                 else:
                     self._send(404, {"error": "not found"})
             except Exception as e:
@@ -749,6 +840,11 @@ def main():
     for name, fn in (("search", fast_search), ("deep", deep_search), ("ask", ask)):
         s = sub.add_parser(name); s.add_argument("kb_dir"); s.add_argument("query")
         s.add_argument("--k", type=int, default=5); s.add_argument("--json", action="store_true")
+        if name in ("search", "ask"):
+            s.add_argument("--hybrid", action="store_true",
+                           help="BM25∪向量 RRF 融合(benchmark 验证; 需先 emb 且设 EMB_BASE_URL)")
+    e = sub.add_parser("emb"); e.add_argument("kb_dir")
+    e.add_argument("--url", default=None, help="覆盖 EMB_BASE_URL")
     sv = sub.add_parser("serve"); sv.add_argument("kb_dir"); sv.add_argument("--port", type=int, default=8770)
     rm = sub.add_parser("remote"); rm.add_argument("server"); rm.add_argument("mode",
                                         choices=["search", "deep", "ask"]); rm.add_argument("query")
@@ -761,8 +857,15 @@ def main():
         print(json.dumps(out, ensure_ascii=False, indent=1))
     elif a.cmd == "info":
         cmd_info(a.kb_dir)
+    elif a.cmd == "emb":
+        print(json.dumps(build_emb(a.kb_dir, a.url), ensure_ascii=False, indent=1))
     elif a.cmd in ("search", "deep", "ask"):
-        res = {"search": fast_search, "deep": deep_search, "ask": ask}[a.cmd](a.kb_dir, a.query, a.k)
+        if a.cmd == "search" and a.hybrid:
+            res = hybrid_search(a.kb_dir, a.query, a.k)
+        elif a.cmd == "ask" and a.hybrid:
+            res = ask(a.kb_dir, a.query, a.k, hybrid=True)
+        else:
+            res = {"search": fast_search, "deep": deep_search, "ask": ask}[a.cmd](a.kb_dir, a.query, a.k)
         if a.cmd == "ask":
             print(res["answer"])
             for c in res["citations"]:
