@@ -58,6 +58,11 @@ ASK_MODEL = os.environ.get("ASK_MODEL", JUDGE_MODEL or "Qwen3.8-Flash-Next-Sushi
 ASK_URL = f"{ASK_BASE_URL.rstrip('/')}/chat/completions" if ASK_BASE_URL else ""
 EMB_URL = os.environ.get("EMB_BASE_URL", "").strip()   # 完整端点, 如 http://127.0.0.1:8767/v1/embeddings
 EMB_MODEL = os.environ.get("EMB_MODEL", "bge-m3").strip()
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "").strip()   # 裁判/答题端点需要鉴权时(如 gpt-load :3001)
+
+
+def _llm_headers():
+    return {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
 
 INDEX_NAME = "wiki"
 CHUNK_TARGET = 400        # 目标块长(字符)
@@ -427,6 +432,7 @@ class Judge:
                                         "messages": [{"role": "system", "content": JUDGE_SYS},
                                                      {"role": "user", "content": user}],
                                         "temperature": 0, "max_tokens": 8},
+                                  headers=_llm_headers(),
                                   timeout=30, proxies={"http": None, "https": None})
                 r.raise_for_status()
                 raw = r.json()["choices"][0]["message"]["content"]
@@ -745,6 +751,7 @@ def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False, con=None) 
                             "messages": [{"role": "system", "content": ASK_SYS},
                                          {"role": "user", "content": user}],
                             "temperature": 0.2, "max_tokens": 1200},
+                      headers=_llm_headers(),
                       timeout=180, proxies={"http": None, "https": None})
     r.raise_for_status()
     ans = (r.json().get("choices") or [{}])[0].get("message", {}).get("content") or ""
