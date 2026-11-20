@@ -15,7 +15,7 @@
   python3 sagwiki.py info <kb_dir>
   python3 sagwiki.py search <kb_dir> "查询" [--k 5] [--json]
   python3 sagwiki.py deep   <kb_dir> "查询" [--k 5]
-  python3 sagwiki.py ask    <kb_dir> "问题" [--k 6]
+  python3 sagwiki.py ask    <kb_dir> "问题" [--k 6] [--hybrid] [--strict]
   python3 sagwiki.py serve  <kb_dir> --port 8770
   python3 sagwiki.py remote http://host:port search "查询"
 
@@ -94,6 +94,14 @@ JUDGE_SYS = ("你是多跳检索裁判。只输出一个 0 到 1 之间的数字
              "无关=0。复合问题(含多个子问题)下,段落只要对任一部分有用就应有分。")
 ASK_SYS = ("你是本地知识库问答引擎。只依据下方编号证据段回答问题;"
            "引用处标注 [n] 对应证据编号; 证据不足时明确说明, 不要用外部知识补全。")
+# strict 变体: 逐证据核对 + 专名/数字逐字。benchmark e 臂(同检索, 仅此 prompt 不同):
+# 30 题 4.57 vs 默认 4.47(净+0.10), 修好"答不全/过度自信"类(q15/q16/q17/q19),
+# 但"证据块本身误导"类会锁死在错块上(q00 2→1)——故 opt-in, 语料偏精确词时开。
+ASK_SYS_STRICT = ("你是本地知识库问答引擎。只依据下方编号证据段回答问题。\n"
+                  "回答前先逐条核对每个证据段实际陈述了什么, 严格区分'证据段明确写出的'与'你自己推断的'。\n"
+                  "专有名词/组件名/数字/版本号/端口必须与证据段逐字一致, 证据段没有提到的不要补; "
+                  "不要用某个证据段里的词去解释另一个证据段的主题。\n"
+                  "引用处标注 [n] 对应证据编号; 证据不足时明确说明缺什么, 不要用外部知识补全。")
 
 
 def _kb_paths(kb_dir: str) -> dict:
@@ -736,7 +744,8 @@ def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None) -> dict:
 
 
 # ---------------------------------------------------------------- Q&A
-def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False, con=None) -> dict:
+def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
+        strict: bool = False, con=None) -> dict:
     if not (ASK_URL and ASK_MODEL):
         die("ASK_BASE_URL/ASK_MODEL(或 JUDGE_*) 未设置, 无法作答")
     recs = hybrid_search(kb_dir, question, k, con=con) if hybrid else fast_search(kb_dir, question, k, con=con)
@@ -748,7 +757,7 @@ def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False, con=None) 
     user = f"证据段:\n\n" + "\n\n".join(blocks) + f"\n\n问题:{question}\n\n请回答(引用标注 [n])。"
     r = requests.post(ASK_URL,
                       json={"model": ASK_MODEL,
-                            "messages": [{"role": "system", "content": ASK_SYS},
+                            "messages": [{"role": "system", "content": ASK_SYS_STRICT if strict else ASK_SYS},
                                          {"role": "user", "content": user}],
                             "temperature": 0.2, "max_tokens": 1200},
                       headers=_llm_headers(),
@@ -863,6 +872,7 @@ def serve(kb_dir: str, port: int):
                         self._send(400, {"error": "missing ?q="}); return
                     self._send(200, ask(kb, query, int(q.get("k", ["6"])[0]),
                                         hybrid=q.get("hybrid", ["0"])[0] in ("1", "true"),
+                                        strict=q.get("strict", ["0"])[0] in ("1", "true"),
                                         con=shared["con"]))
                 else:
                     self._send(404, {"error": "not found"})
@@ -897,6 +907,9 @@ def main():
         if name in ("search", "ask"):
             s.add_argument("--hybrid", action="store_true",
                            help="BM25∪向量 RRF 融合(benchmark 验证; 需先 emb 且设 EMB_BASE_URL)")
+        if name == "ask":
+            s.add_argument("--strict", action="store_true",
+                           help="逐证据核对+专名/数字逐字(语料偏精确词时开; 见 BENCHMARK e 臂)")
     e = sub.add_parser("emb"); e.add_argument("kb_dir")
     e.add_argument("--url", default=None, help="覆盖 EMB_BASE_URL")
     sv = sub.add_parser("serve"); sv.add_argument("kb_dir"); sv.add_argument("--port", type=int, default=8770)
@@ -916,8 +929,10 @@ def main():
     elif a.cmd in ("search", "deep", "ask"):
         if a.cmd == "search" and a.hybrid:
             res = hybrid_search(a.kb_dir, a.query, a.k)
-        elif a.cmd == "ask" and a.hybrid:
-            res = ask(a.kb_dir, a.query, a.k, hybrid=True)
+        elif a.cmd == "ask":
+            res = ask(a.kb_dir, a.query, a.k,
+                      hybrid=getattr(a, "hybrid", False),
+                      strict=getattr(a, "strict", False))
         else:
             res = {"search": fast_search, "deep": deep_search, "ask": ask}[a.cmd](a.kb_dir, a.query, a.k)
         if a.cmd == "ask":
