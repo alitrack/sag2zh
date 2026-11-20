@@ -344,8 +344,18 @@ def ladder_search(con, query: str, df: dict[str, int], n_docs: int):
         attempts.append({"level": label, "query": " ".join(toks), "hits": len(hits)})
         return hits
 
-    hits = q([query])
-    attempts.append({"level": "L0", "query": query, "hits": len(hits)})
+    # L0 优先用原始 query(保持与既有基线完全一致的 BM25 行为)。
+    # 但 tantivy 查询解析器会把反引号/括号等特殊字符当运算符, 含代码符号的
+    # 自然语言问法(如 "运行 `foo.lua`")会触发 Syntax Error 整查询崩溃、/search
+    # 返回 error。仅在原文解析失败时回退到 jieba 分词 token(只含中英文/数字,
+    # 解析器安全; BM25 本是 token 级, 语义等价)。正常查询走原文, 零行为变化。
+    try:
+        hits = q([query])
+        l0_query = query
+    except Exception:
+        hits = q(tokens) if tokens else []
+        l0_query = " ".join(tokens) or query
+    attempts.append({"level": "L0", "query": l0_query, "hits": len(hits)})
     if hits:
         return hits, attempts
     l1 = [t for t in tokens if t not in STOP and len(t) > 1]
