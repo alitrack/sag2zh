@@ -15,7 +15,7 @@
   python3 sagwiki.py info <kb_dir>
   python3 sagwiki.py search <kb_dir> "查询" [--k 5] [--json]
   python3 sagwiki.py deep   <kb_dir> "查询" [--k 5]
-  python3 sagwiki.py ask    <kb_dir> "问题" [--k 6] [--hybrid] [--strict]
+  python3 sagwiki.py ask    <kb_dir> "问题" [--k 6] [--hybrid] [--strict] [--neighbor]
   python3 sagwiki.py serve  <kb_dir> --port 8770
   python3 sagwiki.py remote http://host:port search "查询"
 
@@ -705,8 +705,28 @@ def build_emb(kb_dir: str, url: str | None = None, batch: int = 64) -> dict:
     return {"embedded_new": n_new, "total": len(rows), "db": str(emb_db)}
 
 
-def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None) -> dict:
-    """BM25 top-2k ∪ 向量 top-k → RRF → top-k。benchmark 验证 4.47/5(笔记语料)。"""
+def _adjacent_chunks(con, did: int) -> list[int]:
+    """±1 同文档邻块 chunk_id(按 offset 序)。正确块常与高排名块相邻(benchmark e2/e3 验证)。"""
+    row = con.execute("SELECT path, \"offset\" FROM chunks WHERE chunk_id=?", [did]).fetchone()
+    if not row:
+        return []
+    path, off = row
+    out = []
+    prev = con.execute("SELECT chunk_id FROM chunks WHERE path=? AND \"offset\"<? "
+                       "ORDER BY \"offset\" DESC LIMIT 1", [path, off]).fetchone()
+    if prev:
+        out.append(prev[0])
+    nxt = con.execute("SELECT chunk_id FROM chunks WHERE path=? AND \"offset\">? "
+                      "ORDER BY \"offset\" ASC LIMIT 1", [path, off]).fetchone()
+    if nxt:
+        out.append(nxt[0])
+    return out
+
+
+def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None,
+                  neighbor: bool = False, max_neighbor: int = 4) -> dict:
+    """BM25 top-2k ∪ 向量 top-k → RRF → top-k。neighbor=每命中块 ±1 同文档邻块补召回。
+    benchmark 验证: 默认 4.47, +neighbor 4.57, +neighbor+strict prompt 4.73(打平 oracle)。"""
     P = _kb_paths(kb_dir)
     emb_db = P["kb"] / "emb.duckdb"
     if not emb_db.exists():
@@ -730,6 +750,15 @@ def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None) -> dict:
     own = con is None
     con2 = con or duckdb.connect(str(P["db"]),
                                  config={"allow_unsigned_extensions": "true"})
+    if neighbor:
+        nb: list[int] = []
+        for b in top_ids:
+            for n in _adjacent_chunks(con2, b):
+                if n not in top_ids and n not in nb:
+                    nb.append(n)
+            if len(nb) >= max_neighbor:
+                break
+        top_ids = top_ids + nb[:max_neighbor]
     results = []
     for did in top_ids:
         row = con2.execute("SELECT chunk_id, path, \"offset\", \"length\", body "
@@ -739,16 +768,18 @@ def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None) -> dict:
                             "offset": row[2], "length": row[3], "text": row[4]})
     if own:
         con2.close()
-    return {"query": query, "mode": "hybrid(bm25+vec-rrf)", "n_hits": len(bm25_ranks),
+    mode = "hybrid(bm25+vec-rrf)" + ("+neighbor" if neighbor else "")
+    return {"query": query, "mode": mode, "n_hits": len(bm25_ranks),
             "results": results}
 
 
 # ---------------------------------------------------------------- Q&A
 def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
-        strict: bool = False, con=None) -> dict:
+        strict: bool = False, neighbor: bool = False, con=None) -> dict:
     if not (ASK_URL and ASK_MODEL):
         die("ASK_BASE_URL/ASK_MODEL(或 JUDGE_*) 未设置, 无法作答")
-    recs = hybrid_search(kb_dir, question, k, con=con) if hybrid else fast_search(kb_dir, question, k, con=con)
+    recs = (hybrid_search(kb_dir, question, k, con=con, neighbor=neighbor)
+            if hybrid else fast_search(kb_dir, question, k, con=con))
     if not recs["results"]:
         return {"question": question, "answer": "知识库中没有检索到相关证据。", "citations": []}
     blocks = []
@@ -856,7 +887,8 @@ def serve(kb_dir: str, port: int):
                     if q.get("hybrid", ["0"])[0] in ("1", "true"):
                         self._send(200, hybrid_search(kb, query,
                                                       int(q.get("k", ["8"])[0]),
-                                                      con=shared["con"]))
+                                                      con=shared["con"],
+                                                      neighbor=q.get("neighbor", ["0"])[0] in ("1", "true")))
                         return
                     self._send(200, fast_search(kb, query,
                                                 int(q.get("k", ["5"])[0]),
@@ -873,6 +905,7 @@ def serve(kb_dir: str, port: int):
                     self._send(200, ask(kb, query, int(q.get("k", ["6"])[0]),
                                         hybrid=q.get("hybrid", ["0"])[0] in ("1", "true"),
                                         strict=q.get("strict", ["0"])[0] in ("1", "true"),
+                                        neighbor=q.get("neighbor", ["0"])[0] in ("1", "true"),
                                         con=shared["con"]))
                 else:
                     self._send(404, {"error": "not found"})
@@ -910,6 +943,8 @@ def main():
         if name == "ask":
             s.add_argument("--strict", action="store_true",
                            help="逐证据核对+专名/数字逐字(语料偏精确词时开; 见 BENCHMARK e 臂)")
+            s.add_argument("--neighbor", action="store_true",
+                           help="hybrid 时每命中块 ±1 同文档邻块补召回(e3 臂; 与 --hybrid 同用)")
     e = sub.add_parser("emb"); e.add_argument("kb_dir")
     e.add_argument("--url", default=None, help="覆盖 EMB_BASE_URL")
     sv = sub.add_parser("serve"); sv.add_argument("kb_dir"); sv.add_argument("--port", type=int, default=8770)
@@ -932,7 +967,8 @@ def main():
         elif a.cmd == "ask":
             res = ask(a.kb_dir, a.query, a.k,
                       hybrid=getattr(a, "hybrid", False),
-                      strict=getattr(a, "strict", False))
+                      strict=getattr(a, "strict", False),
+                      neighbor=getattr(a, "neighbor", False))
         else:
             res = {"search": fast_search, "deep": deep_search, "ask": ask}[a.cmd](a.kb_dir, a.query, a.k)
         if a.cmd == "ask":
