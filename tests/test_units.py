@@ -65,6 +65,62 @@ def test_expansion_terms_df_cap():
 # ---------------------------------------------------------------- 共享内核纯函数
 # N-P1-2: 两集成测试模块 skipif(not HAS_EXT), 无扩展环境退化为纯函数测试;
 # 以下原语必须在此独立钉死, 不依赖 TANTIVY_EXT_PATH。
+def test_interleave_new_round_robin():
+    # review #1: 旧实现按词序塞 dict 再截断 → 首词 ≥max_new 命中时后续词饿死;
+    # 现按「各词第 rank 名」交错。首词 12 命中、次词 3 命中、max_new=5:
+    # 旧实现 new_list 全被首词占满; 现必须两侧都有贡献。
+    per_term = [("w1", [(1, 9.0), (2, 8.0), (3, 7.0), (4, 6.0), (5, 5.0),
+                        (6, 4.0), (7, 3.0), (8, 2.0), (9, 1.0), (10, 0.5),
+                        (11, 0.4), (12, 0.3)]),
+                ("w2", [(20, 9.0), (21, 8.0), (22, 7.0)])]
+    out = sag_core.interleave_new(per_term, 5)
+    ids = [did for _, did, _ in out]
+    assert len(out) == 5
+    assert 20 in ids and 21 in ids    # 次词候选必须进额(旧实现饿死)
+    # rank0: w1#1, w2#20 → rank1: w1#2, w2#21 → rank2: w1#3 (满 5 停)
+    assert ids == [1, 20, 2, 21, 3]
+
+
+def test_interleave_new_short_lists():
+    # 某词命中少于 max_new 时不报错, 只出实际有的
+    per_term = [("w1", [(1, 1.0)]), ("w2", [])]
+    assert sag_core.interleave_new(per_term, 5) == [("w1", 1, 1.0)]
+    assert sag_core.interleave_new([], 5) == []
+
+
+def test_frontier_ids_none_sinks_and_filters():
+    # review B3/IR#7: jev=None(解析失败)沉底不进 frontier; p>0 过滤; 分数降序
+    scored = [{"id": 1, "jev": 0.9}, {"id": 2, "jev": None},
+              {"id": 3, "jev": 0.0}, {"id": 4, "jev": 0.5},
+              {"id": 5, "jev": None}, {"id": 6, "jev": 0.9}]
+    assert sag_core.frontier_ids(scored, 2) == [1, 6]   # None 沉底, 0 被滤
+    assert sag_core.frontier_ids(scored, 10) == [1, 6, 4]
+    assert sag_core.frontier_ids([], 2) == []
+
+
+def test_new_run_tag_unique():
+    # review C5: 秒级时间戳同秒碰撞 → 微秒+随机后缀必须唯一
+    tags = {sag2zh._new_run_tag() for _ in range(200)}
+    assert len(tags) == 200
+    # 格式: 秒级前缀仍可按字典序=时间序排序(审计目录排序依赖)
+    assert all(t[:15].replace("-", "").isdigit() for t in tags)
+
+
+def test_build_query_terms_variants():
+    # 省市区县州后缀剥离 + 3 字全中文词 2 字前缀变体(修 jieba 粒度失配)
+    terms = [{"term": "杭州市"}, {"term": "陈默于"}, {"term": "山水"}]
+    out = sag_core.build_query_terms(terms)
+    assert ("杭州市", False) in out and ("杭州", True) in out   # 后缀剥离
+    assert ("陈默于", False) in out and ("陈默", True) in out   # 前缀变体
+    assert ("山水", False) in out                                # 2 字不触发
+
+
+def test_judge_down_is_shared_exception():
+    # 两侧 JudgeDown 必须是同一类(sag_core 共享), 否则 except 捕获失效
+    assert sag2zh.JudgeDown is sag_core.JudgeDown
+    assert sagwiki.JudgeDown is sag_core.JudgeDown
+
+
 def test_load_index_safely_tolerates_only_registration_conflict():
     # N-P1-3: conflict/already-registered(本进程已建索引, 良性)容忍;
     # 其余错误(索引目录不存在/损坏)必须抛出, 不再静默 warn 后带病继续。

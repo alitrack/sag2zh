@@ -7,8 +7,8 @@ import json
 
 import pytest
 
-from conftest import (HAS_EXT, audit_records, run_cli, sag2zh_env,
-                      write_sag2zh_corpus)
+from conftest import (HAS_EXT, JUDGE_ALLFAIL_URL, audit_records, run_cli,
+                      sag2zh_env, write_sag2zh_corpus)
 
 pytestmark = pytest.mark.skipif(not HAS_EXT,
                                 reason="TANTIVY_EXT_PATH 未设置或扩展不存在")
@@ -83,6 +83,28 @@ def test_judge_failure_isolation(tmp_path, built):
     ok = [s for s in jev["scores"] if s["p"] is not None]
     assert len(failed) >= 1 and len(ok) >= 1
     assert all((s["err"] or "").startswith("judge_down") for s in failed)
+
+
+def test_judge_full_down_degrades(tmp_path, built):
+    # N-P1-2b: 裁判全败(端点全 500)→ score_pool 全败抛 JudgeDown →
+    # run_sag2 except 分支重跑 ladder 返回纯 BM25(degraded=True)。
+    # 旧实现无此路径测试; 若 except 分支被破坏(如改 raise 未重跑)会静默吞错。
+    env = {**built, "JUDGE_BASE_URL": JUDGE_ALLFAIL_URL}
+    r = run_cli("sag2zh.py", ["search", "SEED 记载"], env=env)
+    assert r.returncode == 0, r.stderr
+    assert "degraded=True" in r.stdout
+    recs = audit_records(tmp_path / "runs")
+    deg = [x for x in recs if x["stage"] == "degraded"]
+    assert deg and deg[0]["mode"] == "pure_bm25"
+    # 降级后返回的 top5 必须等于纯 BM25 阶梯结果(重跑 ladder 的语义)
+    import re
+    r2 = run_cli("sag2zh.py", ["baseline", "SEED 记载"], env=built)
+    assert r2.returncode == 0, r2.stderr
+    def top_ids(out, mode):
+        seg = out.split(f"mode={mode}")[1]
+        return [int(m.group(1)) for m in
+                re.finditer(r"^\s*\d+\.\s*\[(\d+)\]", seg, re.M)][:5]
+    assert top_ids(r.stdout, "search") == top_ids(r2.stdout, "baseline")
 
 
 # ---------------------------------------------------------------- eval.py

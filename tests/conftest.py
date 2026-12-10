@@ -34,12 +34,20 @@ HAS_EXT = bool(EXT) and Path(EXT).exists()
 # ---------------------------------------------------------------- 假端点
 class _JudgeHandler(BaseHTTPRequestHandler):
     """FAILME 段→500; GARBAGE 段→不可解析文本; SEED 段→"1"; 其余→"0"。
-    只解析「候选段落:」段——hop1 上下文携带含 SEED 的种子文本, 全文匹配会全判 1。"""
+    只解析「候选段落:」段——hop1 上下文携带含 SEED 的种子文本, 全文匹配会全判 1。
+    ALLFAIL 模式(端点级, N-P1-2b): 一切请求都 500 → JudgeDown 全败路径可测。"""
+
+    all_fail = False
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(n))
         content = body["messages"][-1]["content"]
+        if _JudgeHandler.all_fail:
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         passage = (content.split("候选段落:", 1)[1].split("\n\n", 1)[0]
                    if "候选段落:" in content else "")
         if "FAILME" in passage:
@@ -97,6 +105,22 @@ JUDGE_URL = f"http://127.0.0.1:{_judge_srv.server_address[1]}/v1"
 EMB_URL = f"http://127.0.0.1:{_emb_srv.server_address[1]}/v1/embeddings"
 
 
+class _AllFailJudgeHandler(BaseHTTPRequestHandler):
+    """N-P1-2b: 一切请求都 500 → Judge 全败(JudgeDown)路径可测。
+    独立端口, 不影响主假端点的部分失败语义。"""
+
+    def do_POST(self):
+        self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+_allfail_srv = ThreadingHTTPServer(("127.0.0.1", 0), _AllFailJudgeHandler)
+threading.Thread(target=_allfail_srv.serve_forever, daemon=True).start()
+JUDGE_ALLFAIL_URL = f"http://127.0.0.1:{_allfail_srv.server_address[1]}/v1"
 
 # 模块级 env: 必须在 import sag2zh/sagwiki 之前就位(两者 import 时读配置)
 os.environ["JUDGE_BASE_URL"] = JUDGE_URL
