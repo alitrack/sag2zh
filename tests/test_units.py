@@ -8,6 +8,7 @@ import threading
 import pytest
 
 import sag2zh
+import sag_core
 import sagwiki
 
 
@@ -59,6 +60,47 @@ def test_expansion_terms_df_cap():
     assert "城市" not in terms         # df == n_docs
     assert "x" not in terms           # 单字
     assert "的" not in terms          # 停用词
+
+
+# ---------------------------------------------------------------- 共享内核纯函数
+# N-P1-2: 两集成测试模块 skipif(not HAS_EXT), 无扩展环境退化为纯函数测试;
+# 以下原语必须在此独立钉死, 不依赖 TANTIVY_EXT_PATH。
+def test_load_index_safely_tolerates_only_registration_conflict():
+    # N-P1-3: conflict/already-registered(本进程已建索引, 良性)容忍;
+    # 其余错误(索引目录不存在/损坏)必须抛出, 不再静默 warn 后带病继续。
+    # 旧实现两侧各自字符串匹配且策略不一致(sagwiki raise / sag2zh warn)。
+    def fake_execute(sql, params=None):
+        return []
+
+    class _Con:
+        def execute(self, sql, params=None):
+            return fake_execute(sql, params)
+
+    # 良性: 名字冲突 → 容忍, 不抛
+    class _ConflictCon(_Con):
+        def execute(self, sql, params=None):
+            raise RuntimeError("Catalog Error: Conflict on registration")
+
+    sag_core.load_index_safely(_ConflictCon(), "sag2zh", "/nonexistent")
+
+    # 良性: already registered → 容忍
+    class _RegisteredCon(_Con):
+        def execute(self, sql, params=None):
+            raise RuntimeError("Index already registered in this session")
+
+    sag_core.load_index_safely(_RegisteredCon(), "sag2zh", "/nonexistent")
+
+    # 真错误: 目录不存在 → 必须抛(旧 sag2zh 实现只 warn 后 return con,
+    # 后续 tantivy_search_index 才 traceback, 错误信息丢失)
+    class _BrokenCon(_Con):
+        def execute(self, sql, params=None):
+            raise RuntimeError("IO Error: index directory not found")
+
+    with pytest.raises(RuntimeError):
+        sag_core.load_index_safely(_BrokenCon(), "sag2zh", "/nonexistent")
+
+    # 正常路径: 无异常 → 直接通过
+    sag_core.load_index_safely(_Con(), "sag2zh", "/nonexistent")
 
 
 # ---------------------------------------------------------------- Judge(假端点)

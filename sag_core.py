@@ -189,6 +189,25 @@ def search_term(con, index_name: str, term: str, top_k: int = 10):
         f"top_k:=?)", [term, top_k]).fetchall()
 
 
+def load_index_safely(con, index_name: str, index_path):
+    """tantivy_load_index 的统一容错(N-P1-3, 两侧共用)。
+
+    只容忍「本进程已注册同名索引」的良性冲突(名字冲突/already registered);
+    其余错误(索引目录不存在/损坏/扩展措辞变化)一律抛出——旧实现 sag2zh 侧
+    只 warn 后带病继续, 后续 tantivy_search_index 才 traceback 且错误信息
+    丢失; sagwiki 侧 raise 但两侧匹配逻辑各写一份。措辞匹配仍是字符串级
+    (扩展无结构化已注册判断), 集中到此处便于扩展提供结构化接口后单点替换。
+    """
+    try:
+        con.execute(
+            f"SELECT * FROM tantivy_load_index('{index_name}', path := ?)",
+            [str(index_path)])
+    except Exception as e:  # noqa: BLE001 — 良性冲突容忍, 其余抛出
+        msg = str(e).lower()
+        if "conflict" not in msg and "already registered" not in msg:
+            raise
+
+
 # ---------------------------------------------------------------- 多跳核心原语
 def interleave_new(per_term_hits: list[tuple[str, list[tuple[int, float]]]],
                    max_new: int) -> list[tuple[str, int, float]]:

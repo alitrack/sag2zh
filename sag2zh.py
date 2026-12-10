@@ -54,7 +54,8 @@ JUDGE_SYS = ("你是证据判决器。只输出一个 0 到 1 之间的概率数
 from sag_core import (  # noqa: E402
     INITIAL_TOP_K, EXPAND_MAX_NEW, EXPAND_ROUNDS, SEED_K, JUDGE_TIMEOUT,
     STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
-    build_query_terms, interleave_new, frontier_ids as pick_frontier, score_pool,
+    build_query_terms, interleave_new, frontier_ids as pick_frontier,
+    score_pool, load_index_safely,
 )
 from sag_core import Judge as _CoreJudge  # noqa: E402
 
@@ -69,13 +70,15 @@ def connect_db():
             "(例如 export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension)")
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
     con.execute(f"LOAD '{EXT_PATH}'")
+    # N-P1-3: 统一走 sag_core.load_index_safely(与 sagwiki 同策略)。
+    # 旧实现非 conflict 错误只 warn 后带病继续 → 后续 tantivy_search_index
+    # 才 traceback 且错误信息丢失; 现转 SystemExit(与缺 EXT_PATH 同语义,
+    # CLI 友好提示, 不打裸 traceback)。
     try:
-        # 注: 现版扩展(≥c719377) tantivy_load_index 的 path 为必填命名参数
-        con.execute("SELECT * FROM tantivy_load_index('sag2zh', path := ?)", [str(INDEX_DIR)])
-    except Exception as e:  # noqa: BLE001 — 名字冲突(本进程已建)或目录不存在
-        msg = str(e).lower()
-        if "conflict" not in msg and "already registered" not in msg:
-            print(f"[warn] tantivy_load_index: {e}", file=sys.stderr)
+        load_index_safely(con, "sag2zh", INDEX_DIR)
+    except Exception as e:
+        raise SystemExit(
+            f"tantivy_load_index 失败(先 build?): {e}") from e
     return con
 
 

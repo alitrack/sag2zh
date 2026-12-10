@@ -77,7 +77,8 @@ DEFAULT_EXTS = [".md", ".txt", ".html", ".htm", ".markdown"]
 from sag_core import (  # noqa: E402
     INITIAL_TOP_K, EXPAND_MAX_NEW, EXPAND_ROUNDS, SEED_K,
     STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
-    build_query_terms, interleave_new, frontier_ids as pick_frontier, score_pool,
+    build_query_terms, interleave_new, frontier_ids as pick_frontier,
+    score_pool, load_index_safely,
 )
 from sag_core import Judge as _CoreJudge  # noqa: E402
 
@@ -360,12 +361,12 @@ def ensure_index_loaded(kb_dir: str):
     con = duckdb.connect(str(P["db"]),
                          config={"allow_unsigned_extensions": "true"})
     con.execute(f"LOAD '{EXT_PATH}'")
+    # N-P1-3: 统一走 sag_core.load_index_safely(与 sag2zh 同策略);
+    # 非良性冲突抛出 KBError(serve 转 500, CLI 转退出码 1)
     try:
-        con.execute(f"SELECT * FROM tantivy_load_index('{INDEX_NAME}', path := ?)",
-                    [str(P["index_dir"])])
+        load_index_safely(con, INDEX_NAME, P["index_dir"])
     except Exception as e:
-        if "conflict" not in str(e).lower() and "already registered" not in str(e).lower():
-            raise KBError(f"tantivy_load_index 失败(先 build?): {e}") from e
+        raise KBError(f"tantivy_load_index 失败(先 build?): {e}") from e
     return con
 
 
