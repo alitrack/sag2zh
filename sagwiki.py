@@ -539,9 +539,17 @@ def deep_search(kb_dir: str, question: str, k: int = 5, con=None) -> dict:
         merged = [meta[d][0] for d in sorted(rrf, key=lambda x: -rrf[x])][:k]
         for m in merged:
             m["sub_q"], m["sub_rank"] = subs[meta[m["doc_id"]][1]], meta[m["doc_id"]][2]
-        judge = next((r["judge"] for r in sub_results if r["judge"]), None)
-        res = {"query": question, "mode": "deep(sag2,subq)" if not judge or judge["errors"] == 0
-               else "deep(sag2,subq,partial)", "degraded": any(r["degraded"] for r in sub_results),
+        # N-P1-1(双路收敛): 每子问各建独立 Judge, 旧实现 next() 只取首个子问的
+        # calls/errors → 少计 (N-1) 个子问, mode 的 partial 判定也只看子问 0。
+        # 现累加各子问用量; partial 判定看全体子问的 errors/degraded。
+        sub_judges = [r["judge"] for r in sub_results if r["judge"]]
+        judge = ({"calls": sum(j["calls"] for j in sub_judges),
+                  "errors": sum(j["errors"] for j in sub_judges)}
+                 if sub_judges else None)
+        res = {"query": question,
+               "mode": "deep(sag2,subq)" if not judge or judge["errors"] == 0
+               else "deep(sag2,subq,partial)",
+               "degraded": any(r["degraded"] for r in sub_results),
                "sub_questions": subs, "results": merged, "judge": judge,
                "audit": str(audit / "audit.jsonl")}
     finally:

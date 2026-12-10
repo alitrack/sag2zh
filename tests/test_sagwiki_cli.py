@@ -231,6 +231,41 @@ def test_deep_failure_isolation(kb):
     assert any(v is None for v in jev["scores"].values())
 
 
+def test_deep_subq_judge_stats_accumulated(kb):
+    # N-P1-1(双路收敛): 复合问题拆子问题后, 每子问各建独立 Judge;
+    # 旧实现 res["judge"] 只取首个子问的 calls/errors → 少计 (N-1) 个子问。
+    # 复合问题(4 子问, 逗号分隔)必须报累加值, 且 mode 的 partial 判定看全体。
+    q = "SEED 记载，zorkmid，plumbum，补充说明"   # split_subquestions → 4 子问
+    r = run_cli("sagwiki.py", ["deep", str(kb), q, "--k", "5", "--json"])
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    assert res["mode"].startswith("deep(sag2,subq")
+    assert len(res["sub_questions"]) == 4
+    judge = res["judge"]
+    assert judge is not None
+    # 累加语义(精确): 顶层 judge.calls 必须等于各子问题审计 jev 阶段
+    # 成功判分数之和(请求级, 可从审计精确重建)。旧实现 next() 只取首个
+    # 子问 → 少计。
+    # errors 是请求级计数(每候选网络失败重试 2 次 = 2 次), 审计 n_err 是
+    # 候选级, 维度不同 → errors 只断言下界(≥ 错误候选数)。
+    expected_calls = expected_err_cands = 0
+    for d in (kb / "runs").iterdir():
+        if not d.is_dir():
+            continue
+        for line in (d / "audit.jsonl").read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get("stage") == "jev":
+                expected_calls += rec["n"] - rec.get("n_err", 0)
+                expected_err_cands += rec.get("n_err", 0)
+    assert judge["calls"] == expected_calls, \
+        f"judge.calls={judge['calls']} != 各子问成功判分之和 {expected_calls}"
+    assert judge["errors"] >= expected_err_cands, \
+        f"judge.errors={judge['errors']} < 错误候选数 {expected_err_cands}"
+    assert expected_calls >= 30, "语料/判分规模异常, 测试前提不成立"
+
+
 # ---------------------------------------------------------------- serve
 def test_serve_token_auth(kb):
     # review C1: 默认回环绑定 + SAGWIKI_TOKEN Bearer 鉴权; 无/错 token → 401
