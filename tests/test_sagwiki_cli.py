@@ -93,19 +93,21 @@ def test_build_hidden_ancestor_src(tmp_path):
     assert n >= 1
 
 
-def test_build_all_short_paragraphs_no_crash(tmp_path):
-    # P1 测试中发现的既有边界: 全部段落 < CHUNK_MIN(40) → df 空 →
-    # executemany([]) traceback(HEAD 同样复现); 现应干净退出 0 块
+def test_build_short_paragraph_preserved(tmp_path):
+    # F3: 全部段落 < CHUNK_MIN(40) 不能再静默变成 0 块空库。短段应保留并可检索。
     src = tmp_path / "short_src"
     src.mkdir()
-    (src / "s.md").write_text("# 短\n\n太短了。\n", encoding="utf-8")
+    (src / "s.md").write_text("# 短\n\n端口是 8770。\n\n默认绑定 127.0.0.1。\n", encoding="utf-8")
     kbd = tmp_path / "kb_short"
     r = run_cli("sagwiki.py", ["build", str(kbd), str(src)])
     assert r.returncode == 0, r.stderr
     con = duckdb.connect(str(kbd / "wiki.duckdb"), read_only=True)
     n = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
     con.close()
-    assert n == 0
+    assert n >= 1
+    r = run_cli("sagwiki.py", ["search", str(kbd), "端口", "--k", "3"])
+    assert r.returncode == 0, r.stderr
+    assert "8770" in r.stdout       # 短事实确实入库了
 
 
 # ---------------------------------------------------------------- #12 build 事务/脏标记
@@ -194,6 +196,19 @@ def test_search_basic(kb):
     r = run_cli("sagwiki.py", ["search", str(kb), "zorkmid", "--k", "3"])
     assert r.returncode == 0, r.stderr
     assert "doc" in r.stdout
+
+
+def test_l0_chinese_token_and_falls_through(kb):
+    # F1: 无空格中文问题不能被扩展的 CJK 预切分变成 OR 全库召回;
+    # L0 应为 token-AND(空格连接), 长问题继续走 L1/L2。
+    q = "zorkmid 记载 的 城市 数据 系统 报告 分析 记录 编号 补充说明"
+    r = run_cli("sagwiki.py", ["search", str(kb), q, "--k", "5", "--json"])
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    ladder = res["ladder"]
+    assert ladder[0]["level"] == "L0"
+    assert ladder[0]["hits"] < 20                      # 不是 OR 全库
+    assert any(a["level"] in ("L1", "L2", "L3", "L4") for a in ladder)
 
 
 def test_deep_audit_tags_unique(kb):

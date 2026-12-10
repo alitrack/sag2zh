@@ -7,8 +7,9 @@ import json
 
 import pytest
 
-from conftest import (HAS_EXT, JUDGE_ALLFAIL_URL, audit_records, run_cli,
-                      sag2zh_env, write_sag2zh_corpus)
+from conftest import (HAS_EXT, JUDGE_ALLFAIL_URL, JUDGE_EMPTY_URL,
+                      audit_records, run_cli, sag2zh_env,
+                      write_sag2zh_corpus)
 
 pytestmark = pytest.mark.skipif(not HAS_EXT,
                                 reason="TANTIVY_EXT_PATH 未设置或扩展不存在")
@@ -45,14 +46,28 @@ def test_build_recomputes_df(tmp_path, built):
 
 # ---------------------------------------------------------------- L0 容错
 def test_l0_backtick_fallback(tmp_path, built):
-    # review C3: 反引号等特殊字符触发 tantivy 解析器 Syntax Error → 回退 jieba token
-    # (旧实现直接 traceback; sagwiki b4c5ec4 已修, 此处验证回灌)
+    # C3 + F1: L0 现在一律 token-AND;jieba 过滤掉反引号, 含反引号的查询不再
+    # 触发 tantivy Syntax Error, 且仍命中标识文档。
     r = run_cli("sag2zh.py", ["baseline", "`zorkmid` 记载"], env=built)
     assert r.returncode == 0, r.stderr
     recs = audit_records(tmp_path / "runs")
     l0 = [x for x in recs if x["stage"] == "ladder" and x["level"] == "L0"][0]
     assert "`" not in l0["query"]     # 已回退为 jieba token 查询
     assert 0 in l0["hit_ids"]         # 语义等价: 仍命中标识文档
+
+
+def test_l0_token_and_falls_through(tmp_path, built):
+    # F1: L0 必须是 token-AND(空格连接), 不能把无空格中文串交给扩展做 OR 展开;
+    # 长问题 L0 应为 0/极少命中并继续走 L1/L2, 而不是 64-72/100 命中后短路。
+    q = "SEED 记载 的 城市 数据 系统 报告 分析 记录 编号 补充说明"
+    r = run_cli("sag2zh.py", ["baseline", q], env=built)
+    assert r.returncode == 0, r.stderr
+    recs = audit_records(tmp_path / "runs")
+    ladders = [x for x in recs if x["stage"] == "ladder"]
+    assert ladders[0]["level"] == "L0"
+    assert ladders[0]["query"].startswith("seed ")      # token-AND 串
+    assert ladders[0]["hits"] < 20                      # 不是 OR 全库
+    assert any(x["level"] in ("L1", "L2", "L3", "L4") for x in ladders)
 
 
 # ---------------------------------------------------------------- 多跳管道
@@ -105,6 +120,41 @@ def test_judge_full_down_degrades(tmp_path, built):
         return [int(m.group(1)) for m in
                 re.finditer(r"^\s*\d+\.\s*\[(\d+)\]", seg, re.M)][:5]
     assert top_ids(r.stdout, "search") == top_ids(r2.stdout, "baseline")
+
+
+def test_judge_empty_content_degrades(tmp_path, built):
+    # F2: 端点 200 但 content='' (reasoning 吃满 max_tokens) 时, 全候选 None
+    # 必须降级, 不能以 degraded=False 返回纯 BM25。
+    env = {**built, "JUDGE_BASE_URL": JUDGE_EMPTY_URL}
+    r = run_cli("sag2zh.py", ["search", "SEED 记载"], env=env)
+    assert r.returncode == 0, r.stderr
+    assert "degraded=True" in r.stdout
+    recs = audit_records(tmp_path / "runs")
+    deg = [x for x in recs if x["stage"] == "degraded"]
+    assert deg and "unscored" in deg[0]["reason"]
+
+
+# ---------------------------------------------------------------- build 安全
+def test_build_without_ext_keeps_index(tmp_path, built):
+    # F5: 未设 EXT_PATH 时 build 必须先失败, 不能先 rmtree 旧索引再崩。
+    idx = tmp_path / "index"
+    assert (idx / "meta.json").exists()
+    env = {**built, "TANTIVY_EXT_PATH": ""}
+    r = run_cli("sag2zh.py", ["build"], env=env)
+    assert r.returncode != 0
+    assert "TANTIVY_EXT_PATH" in r.stderr
+    assert idx.exists() and (idx / "meta.json").exists()
+
+
+def test_search_tolerates_stale_corpus(tmp_path, built):
+    # F5: 索引比语料新(手删 doc 0)时, search 不得 KeyError; 悬空 id 应被过滤。
+    corpus_path = tmp_path / "corpus.json"
+    c = json.loads(corpus_path.read_text(encoding="utf-8"))
+    c["docs"] = [d for d in c["docs"] if d["id"] != 0]
+    corpus_path.write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
+    r = run_cli("sag2zh.py", ["search", "SEED 记载"], env=built)
+    assert r.returncode == 0, r.stderr
+    assert "KeyError" not in r.stderr
 
 
 # ---------------------------------------------------------------- eval.py

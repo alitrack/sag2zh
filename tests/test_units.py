@@ -20,13 +20,16 @@ def test_jieba_tokens_basic():
     assert all(t.strip() == t for t in toks)
 
 
-def test_chunks_min_filter_and_offsets():
+def test_chunks_merge_short_and_offsets():
+    # F3: 短段落不能再被静默丢弃。long(50) + 短(2) + long(50) 合计 <CHUNK_TARGET,
+    # 合并为一块; offset 仍指向输入 text 的起点(抽取正文坐标)。
     long1 = "甲" * 50
     text = f"{long1}\n\n短。\n\n{long1[::-1]}\n"
     chunks = sagwiki._chunks_with_offsets(text)
-    assert len(chunks) == 2          # "短。" < CHUNK_MIN(40) 被过滤
-    for c, off in chunks:
-        assert text[off:off + len(c)] == c   # 偏移指向提取正文中的块起点(引文定位)
+    assert len(chunks) == 1
+    c, off = chunks[0]
+    assert "短。" in c                 # 短段被保留, 不是过滤
+    assert text[off:off + len(c)] == c  # 偏移指向抽取正文中的块起点
 
 
 # ---------------------------------------------------------------- scan_source
@@ -115,6 +118,41 @@ def test_build_query_terms_variants():
     assert ("山水", False) in out                                # 2 字不触发
 
 
+def test_score_pool_all_unscored_raises():
+    # F2: 全候选 None(空 content/不可解析)必须走降级, 不能以 degraded=False 返回。
+    class _J:
+        def score(self, *a, **k):
+            return None, "", "unparseable:'x'"
+
+    with pytest.raises(sag_core.JudgeDown):
+        sag_core.score_pool(_J(), "q", [{"id": 1}, {"id": 2}],
+                            {1: "a", 2: "b"}, "", "hop0", lambda *a, **k: None)
+
+
+def test_score_pool_partial_unscored_ok():
+    # 部分失败仍应隔离, 不拖垮整轮(review #10)
+    class _J:
+        def score(self, q, text, context=""):
+            return (None, "", "unparseable:'x'") if text == "b" else (0.5, "0.5", None)
+
+    out = sag_core.score_pool(_J(), "q", [{"id": 1}, {"id": 2}],
+                              {1: "a", 2: "b"}, "", "hop0", lambda *a, **k: None)
+    assert [r["jev"] for r in out] == [0.5, None]
+
+
+def test_extract_text_preserves_identifiers(tmp_path):
+    # F4: 不能把 duckdb_tantivy / SAGWIKI_TOKEN 的词内下划线删掉; 强调/链接要收窄。
+    p = tmp_path / "a.md"
+    p.write_text("# T\n\nduckdb_tantivy 与 SAGWIKI_TOKEN **粗体** "
+                 "[链接](https://example.com/a_b) `code_x`\n",
+                 encoding="utf-8")
+    txt = sagwiki.extract_text(p, ".md")
+    assert "duckdb_tantivy" in txt
+    assert "SAGWIKI_TOKEN" in txt
+    assert "code_x" in txt
+    assert "**" not in txt and "[链接]" not in txt and "粗体" in txt
+
+
 def test_judge_down_is_shared_exception():
     # 两侧 JudgeDown 必须是同一类(sag_core 共享), 否则 except 捕获失效
     assert sag2zh.JudgeDown is sag_core.JudgeDown
@@ -181,6 +219,19 @@ def test_judge_parse_failure_returns_none(mod):
     p, raw, err = j.score("问题", "GARBAGE 段落")
     assert p is None
     assert err and "unparseable" in err
+
+
+def test_judge_empty_content_returns_none():
+    # F2: 思考模型吃满 max_tokens → content='' + finish_reason=length;
+    # 必须给出空内容错误(而不是被当成 0 分), 让 score_pool 能按全 None 降级。
+    from conftest import JUDGE_EMPTY_URL
+
+    j = sag_core.Judge(f"{JUDGE_EMPTY_URL}/chat/completions", "empty",
+                       "sys", lambda q, p, c: p, max_tokens=8)
+    p, raw, err = j.score("问题", "段落")
+    assert p is None
+    assert raw == ""
+    assert err and "empty_content" in err
 
 
 @pytest.mark.parametrize("mod", [sag2zh, sagwiki], ids=["sag2zh", "sagwiki"])

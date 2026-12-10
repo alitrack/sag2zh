@@ -55,7 +55,7 @@ from sag_core import (  # noqa: E402
     INITIAL_TOP_K, EXPAND_MAX_NEW, EXPAND_ROUNDS, SEED_K, JUDGE_TIMEOUT,
     STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
     build_query_terms, interleave_new, frontier_ids as pick_frontier,
-    score_pool, load_index_safely,
+    score_pool, load_index_safely, query_token_string,
 )
 from sag_core import Judge as _CoreJudge  # noqa: E402
 
@@ -87,6 +87,31 @@ def _new_run_tag() -> str:
     与 sagwiki 同一修复), 加微秒+随机后缀。"""
     return (datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             + "-" + os.urandom(3).hex())
+
+
+def _sql_lit(s) -> str:
+    """SQL 字符串字面量转义(路径含单引号时不破坏 LOAD/path:=)。"""
+    return str(s).replace("'", "''")
+
+
+def _looks_like_index(p: Path) -> bool:
+    """只把带 tantivy/sag2zh 元文件的目录认作索引目录。"""
+    return p.is_dir() and any((p / m).exists()
+                              for m in ("_tantivy_meta.json", "__tantivy_meta.json",
+                                        "meta.json"))
+
+
+def _safe_rmtree(p: Path):
+    """删除索引目录前的守卫: 不存在→no-op; 空目录或索引目录→删;
+    其他目录(误设 SAG2ZH_INDEX_DIR)一律拒绝, 防止 rmtree 任意路径。"""
+    if not p.exists():
+        return
+    if not p.is_dir():
+        raise SystemExit(f"拒绝删除 {p}: 不是目录")
+    if any(p.iterdir()) and not _looks_like_index(p):
+        raise SystemExit(f"拒绝删除 {p}: 看起来不是 sag2zh 索引目录"
+                         "(缺 _tantivy_meta.json/meta.json)")
+    shutil.rmtree(p)
 
 
 def load_corpus() -> dict:
@@ -140,19 +165,20 @@ def ladder_search(con, query: str, df: dict[str, int], n_docs: int,
                    hit_ids=[h[0] for h in hits[:20]])
         return hits
 
-    # L0: 原文直传(AND)。tantivy 解析器遇反引号/括号等特殊字符会抛 Syntax Error
-    # 整查询崩溃——解析失败时回退 jieba token(只含中英文/数字, 解析器安全;
-    # BM25 本是 token 级, 语义等价)。与 sagwiki b4c5ec4 同一修复, 回灌(review C3)
+    # L0: token-AND(空格连接 jieba token)。duckdb-tantivy v0.4.1+ 会把无空格的
+    # CJK 连续串预切成 (t1 OR t2 ...),原文直传会让长中文问题 OR 全库召回、
+    # `if hits: return` 让回退阶梯再也不触发(F1, 2026-12-10 复审)。
+    # token-AND 在 v0.3.0 / v0.4.x 上语义一致(空格分隔的词都是 AND);
+    # 反引号等特殊字符也先被 jieba 过滤, 不会再触发 Syntax Error。
+    l0_query = query_token_string(tokens) or query
     try:
         hits = con.execute(
             "SELECT doc_id, score FROM tantivy_search_index('sag2zh', ?, top_k:=?)",
-            [query, 1000]).fetchall()
-        l0_query = query
+            [l0_query, 1000]).fetchall()
     except Exception:
-        hits = q(tokens) if tokens else []
-        l0_query = " ".join(tokens) or query
+        hits = []
     attempts.append({"level": "L0", "query": l0_query, "per_term": [
-        {"term": "(原文)" if l0_query == query else "(jieba回退)",
+        {"term": "(原文)" if l0_query == query else "(token-AND)",
          "hits": len(hits), "ids": [h[0] for h in hits]}]})
     audit.emit("ladder", level="L0", query=l0_query, hits=len(hits),
                hit_ids=[h[0] for h in hits[:20]])
@@ -243,6 +269,12 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
     degraded = False
     try:
         hits, ladder = ladder_search(con, question, df, n_docs, audit)
+        # F5: 索引可能比语料新(build 中途失败/手改 corpus)。悬空 doc_id 会让
+        # texts[did] KeyError; 与 sagwiki review #12 一样过滤并留审计。
+        dangling = [did for did, _ in hits if did not in texts]
+        if dangling:
+            audit.emit("dangling", n=len(dangling), ids=dangling[:20])
+            hits = [(did, sc) for did, sc in hits if did in texts]
         audit.emit("initial", n_hits=len(hits),
                    ladder=[a["level"] for a in ladder],
                    top=[{"id": h[0], "score": round(h[1], 4)} for h in hits[:10]])
@@ -326,8 +358,15 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                 break
 
             context = "\n".join(context_texts)
-            scored = score_pool(judge, question, new_list, texts, context,
-                                f"hop{hop}", emit_jev)
+            try:
+                scored = score_pool(judge, question, new_list, texts, context,
+                                    f"hop{hop}", emit_jev)
+            except JudgeDown as e:
+                # F2: hop>=1 全候选无有效判分时保留已判分的池(partial), 不要
+                # 让外层 fallback 把 hop0 的有效分数一起丢掉。
+                audit.emit("degraded", reason=f"judge_down:{e}", mode="partial_bm25")
+                degraded = True
+                break
             for c in scored:
                 pool[c["id"]]["jev"] = c["jev"]
             frontier_ids = pick_frontier(scored, SEED_K)
@@ -347,7 +386,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                             "hop": c["hop"], "exp_term": c["exp_term"]}
                            for c in allc])
         return {"qid": qid, "final_top5": final5,
-                "initial_top10": initial_top10, "degraded": False,
+                "initial_top10": initial_top10, "degraded": degraded,
                 "pool": {k: {kk: vv for kk, vv in v.items() if kk != "text"}
                          for k, v in pool.items()}}
     except JudgeDown as e:
@@ -369,24 +408,48 @@ def main():
     cmd = sys.argv[1]
     corpus = load_corpus()
     if cmd == "build":
-        # 无条件重算 df: tantivy 索引是全量重建的, 复用旧 df 会让 L2/L3 选词与
+        # F5: 先校验配置/目标目录, 再建索引。旧实现先 rmtree(INDEX_DIR) 再 LOAD,
+        # 未设 EXT_PATH 时会先删掉旧索引再抛原始 traceback。现改为:
+        #   1) 校验 EXT_PATH 与索引目录(拒绝 / 与当前目录);
+        #   2) 在 <index>.building 临时目录建新索引;
+        #   3) 成功后才替换旧索引; 失败保留旧索引。
+        if not EXT_PATH:
+            raise SystemExit(
+                "TANTIVY_EXT_PATH 未设置: 请先 export 指向本地构建的 "
+                "tantivy.duckdb_extension(例如 "
+                "export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension)")
+        if INDEX_DIR.resolve() in (Path("/"), Path.cwd().resolve()):
+            raise SystemExit(f"拒绝把 {INDEX_DIR} 作为索引目录(根目录/当前目录)")
+        tmp_index = INDEX_DIR.with_name(INDEX_DIR.name + ".building")
+        for p in (INDEX_DIR, tmp_index):
+            if p.exists() and p.is_dir() and any(p.iterdir()) and not _looks_like_index(p):
+                raise SystemExit(f"拒绝使用 {p}: 看起来不是 sag2zh 索引目录"
+                                 "(缺 _tantivy_meta.json/meta.json)")
+        _safe_rmtree(tmp_index)
+        # 无条件重算 df: 索引是全量重建的, 复用旧 df 会让 L2/L3 选词与
         # 扩展词过滤同新语料错位(review IR#6; 100 docs 成本可忽略)
         df = corpus_df(corpus)
-        DF_PATH.write_text(json.dumps(df, ensure_ascii=False, indent=0))
-        if INDEX_DIR.exists():
-            shutil.rmtree(INDEX_DIR)
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-        con.execute(f"LOAD '{EXT_PATH}'")
-        con.execute("CREATE TABLE docs(doc_id INTEGER, body VARCHAR)")
-        con.executemany("INSERT INTO docs VALUES (?,?)",
-                        [(d["id"], d["text"]) for d in corpus["docs"]])
-        t0 = time.time()
-        r = con.execute(
-            "SELECT * FROM tantivy_create_index('sag2zh','docs',"
-            " id_column:='doc_id', text_column:='body', language:='chinese',"
-            f" path:='{INDEX_DIR}')").fetchall()
-        print(f"index: {r} build_ms={round((time.time()-t0)*1000,1)} "
-              f"df_terms={len(df)}")
+        try:
+            con.execute(f"LOAD '{_sql_lit(EXT_PATH)}'")
+            con.execute("CREATE TABLE docs(doc_id INTEGER, body VARCHAR)")
+            con.executemany("INSERT INTO docs VALUES (?,?)",
+                            [(d["id"], d["text"]) for d in corpus["docs"]])
+            t0 = time.time()
+            r = con.execute(
+                "SELECT * FROM tantivy_create_index('sag2zh','docs',"
+                " id_column:='doc_id', text_column:='body', language:='chinese',"
+                f" path:='{_sql_lit(tmp_index)}')").fetchall()
+        except BaseException:
+            con.close()
+            shutil.rmtree(tmp_index, ignore_errors=True)
+            raise
+        con.close()
+        _safe_rmtree(INDEX_DIR)
+        os.replace(tmp_index, INDEX_DIR)
+        DF_PATH.write_text(json.dumps(df, ensure_ascii=False, indent=0))
+        print(f"index: {[(x[0], str(INDEX_DIR), *x[2:]) for x in r]} "
+              f"build_ms={round((time.time()-t0)*1000,1)} df_terms={len(df)}")
         return
     if cmd in ("baseline", "search"):
         question = sys.argv[2]
@@ -407,6 +470,8 @@ def main():
             con = connect_db()
             hits, ladder = ladder_search(con, question, df, n_docs, audit)
             con.close()
+            texts = doc_by_id(corpus)
+            hits = [(did, sc) for did, sc in hits if did in texts]
             res = {"qid": "adhoc",
                    "final_top5": [h[0] for h in hits[:5]],
                    "initial_top10": [h[0] for h in hits[:10]],

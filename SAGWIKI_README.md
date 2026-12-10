@@ -5,9 +5,9 @@ Recall@5 0.967 已验证）。一个命令把任意文件夹变成可搜索的�
 
 | 模式 | 命令 | 说明 | LLM |
 |---|---|---|---|
-| 快速搜索 | `search` | BM25 回退阶梯（L0 AND 原文 → L1 去停用 → L2 逐词 sumBM25+RRF → L3 最稀有词），毫秒级 | 无 |
+| 快速搜索 | `search` | BM25 回退阶梯（L0 token-AND → L1 去停用 → L2 逐词 sumBM25+RRF → L3 最稀有词），毫秒级 | 无 |
 | 深度搜索 | `deep` | SAG2 多跳：阶梯检索 → JEV 裁判判分 → TF-IDF 扩展词 → 新候选 → 再判分（最多 2 跳） | 裁判 |
-| Q&A | `ask` | 检索 top-k 证据段 → LLM 只依据证据段作答，[n] 引文 = path@字符偏移（可定位原文） | 答案 |
+| Q&A | `ask` | 检索 top-k 证据段 → LLM 只依据证据段作答，[n] 引文 = path@字符偏移（偏移指向**抽取后的正文**，不是原文件字节位置） | 答案 |
 | 服务 | `serve` | HTTP API（/health /search /deep /ask），agent 与远端共享同一索引 | 视端点 |
 | 瘦客户端 | `remote` | 本机无 tantivy 扩展时，访问远端 serve | — |
 
@@ -20,8 +20,11 @@ Recall@5 0.967 已验证）。一个命令把任意文件夹变成可搜索的�
 
 ## 依赖
 - Python venv（uv 建）：`duckdb==1.5.6` + `jieba` + `requests`
-- **duckdb-tantivy 扩展 v0.3.0**（本地构建，未签名，`allow_unsigned_extensions` 加载）
+- **duckdb-tantivy 扩展 v0.3.0 或 v0.4.x**（本地构建，未签名，`allow_unsigned_extensions` 加载）
   - 源码：`~/ws/duckdb-tantivy`（v0.3.0 持久命名索引）
+  - **v0.4.1+ 改了 CJK 查询语义**：无空格中文串会被预切成 `(t1 OR t2 ...)`，v0.3.0 是 phrase。
+    本仓库的 L0 现在用 jieba token 空格连接（token-AND），两个版本语义一致；
+    不要用原文直传测试（v0.4.3 会 OR 命中全库、回退阶梯失效）。
   - 构建/验证：`bash scripts/run_chinese_e2e.sh`（离线 rebuild + stamp + 全测试）
   - 注意：`.so/.dylib` 必须从**当前源码**构建——仓库里若残留旧 v0.2 二进制只有
     `bm25_search`（临时索引），没有 `tantivy_create_index/search_index/load_index`。
@@ -34,6 +37,9 @@ export TANTIVY_EXT_PATH=/Users/sa/ws/ext_v030/tantivy.duckdb_extension
 # 可选 LLM 端点（OpenAI 兼容；不设置时 deep 自动降级纯 BM25，ask 不可用）
 export JUDGE_BASE_URL=http://127.0.0.1:12345/v1
 export JUDGE_MODEL=Qwen3.8-Flash-Next-Sushi-2.6bpw
+# reasoning 端点: 关思考, 否则 max_tokens 会被 reasoning 吃空(content='') → 降级
+export JUDGE_MAX_TOKENS=64
+export JUDGE_EXTRA_JSON='{"chat_template_kwargs":{"enable_thinking":false}}'
 # ask 可另指: export ASK_BASE_URL=... ASK_MODEL=...
 
 python3 sagwiki.py build <kb_dir> <source_folder> [--ext .md,.txt,.html,.htm]

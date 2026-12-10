@@ -48,8 +48,14 @@ class _JudgeHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        passage = (content.split("候选段落:", 1)[1].split("\n\n", 1)[0]
-                   if "候选段落:" in content else "")
+        passage = ""
+        if "候选段落:" in content:
+            passage = content.split("候选段落:", 1)[1]
+            # F3 后一个 chunk 可能含多段(短段合并), 不能只取到第一个空行。
+            for marker in ("\n\n已选上下文:", "\n\n请判断", "\n\n请输出"):
+                if marker in passage:
+                    passage = passage.split(marker, 1)[0]
+                    break
         if "FAILME" in passage:
             self.send_response(500)
             self.send_header("Content-Length", "0")
@@ -103,6 +109,29 @@ _emb_srv = ThreadingHTTPServer(("127.0.0.1", 0), _EmbHandler)
 threading.Thread(target=_emb_srv.serve_forever, daemon=True).start()
 JUDGE_URL = f"http://127.0.0.1:{_judge_srv.server_address[1]}/v1"
 EMB_URL = f"http://127.0.0.1:{_emb_srv.server_address[1]}/v1/embeddings"
+
+
+class _EmptyJudgeHandler(BaseHTTPRequestHandler):
+    """F2: 空 content + finish_reason=length(reasoning 吃满 max_tokens 的形态)。"""
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        self.rfile.read(n)
+        out = json.dumps({"choices": [{"message": {"content": ""},
+                                       "finish_reason": "length"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *a):
+        pass
+
+
+_empty_srv = ThreadingHTTPServer(("127.0.0.1", 0), _EmptyJudgeHandler)
+threading.Thread(target=_empty_srv.serve_forever, daemon=True).start()
+JUDGE_EMPTY_URL = f"http://127.0.0.1:{_empty_srv.server_address[1]}/v1"
 
 
 class _AllFailJudgeHandler(BaseHTTPRequestHandler):

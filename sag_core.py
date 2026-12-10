@@ -6,7 +6,7 @@ C3: 两文件各自维护 ~130 行多跳主循环 + Judge + 扩展词 + 回退�
 bug——sagwiki b4c5ec4 修的 L0 反引号容错, sag2zh 忘了修(含反引号查询直接
 traceback)。本模块把**算法层**收敛到单一实现; 两个 CLI 做薄壳。
 
-# 共享什么(行为保持, 28 个测试为回归契约)
+# 共享什么(行为保持, 49 个测试为回归契约)
 
 - 常量: INITIAL_TOP_K / EXPAND_MAX_TERMS / EXPAND_MAX_NEW / EXPAND_ROUNDS /
   SEED_K / CONTEXT_K / JUDGE_WORKERS / DF_CAP_RATIO / PREFIX_VARIANT / JUDGE_TIMEOUT
@@ -35,7 +35,9 @@ traceback)。本模块把**算法层**收敛到单一实现; 两个 CLI 做薄�
 
 统一 1/2/4 属算法决策(P3 评测可信度项), 不在重构范围; 届时改 sag_core 一处生效。
 """
+import json
 import math
+import os
 import re
 import threading
 import time
@@ -55,6 +57,26 @@ JUDGE_WORKERS = 4
 DF_CAP_RATIO = 0.1      # 扩展词: df > N*0.1 视为过频, 丢弃
 PREFIX_VARIANT = True   # 3 字全中文词追加 2 字前缀变体(修"陈默于"失配)
 JUDGE_TIMEOUT = 30
+# 裁判 max_tokens: 8 在 reasoning 模型上会被 reasoning 全部吃掉(content=''),
+# 导致全候选 None 却仍报 degraded=False(F2, 2026-12-10 复审)。默认 64;
+# 端点若仍返回空, 用 JUDGE_EXTRA_JSON 透传关闭思考的参数。
+JUDGE_MAX_TOKENS = int(os.environ.get("JUDGE_MAX_TOKENS", "64"))
+
+
+def _judge_extra_body() -> dict:
+    """JUDGE_EXTRA_JSON: 透传到裁判请求体的 JSON 对象(如
+    {"chat_template_kwargs":{"enable_thinking":false}} 或 {"reasoning_effort":"none"}).
+    解析失败直接报错, 不静默忽略配置。"""
+    raw = os.environ.get("JUDGE_EXTRA_JSON", "").strip()
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"JUDGE_EXTRA_JSON 不是合法 JSON: {e}") from e
+    if not isinstance(obj, dict):
+        raise ValueError("JUDGE_EXTRA_JSON 必须是 JSON 对象(键值对)")
+    return obj
 
 STOP = set("""
 的 了 是 在 和 与 及 或 等 为 被 把 从 到 向 对 着 就 都 而 也 很 太 最 吗 呢 吧 啊 哦 嗯
@@ -75,6 +97,18 @@ def jieba_tokens(s: str) -> list[str]:
     return out
 
 
+def query_token_string(tokens: list[str]) -> str:
+    """L0 查询串: 空格连接 jieba token(去空)。
+
+    duckdb-tantivy v0.4.1+ 会把无空格的 CJK 连续串预切成
+    ``(t1 OR t2 ...)``;只有空格分隔的词之间才是 AND。L0 若直接传原文,
+    长中文问题会变成 OR 全库召回, ``if hits: return`` 让回退阶梯永不触发。
+    用 token-AND 查询才符合 README 的 L0 语义(v0.3.0 的 phrase 行为也
+    是 0 命中;token-AND 在两个版本上一致)。
+    """
+    return " ".join(t for t in tokens if t)
+
+
 class JudgeDown(Exception):
     pass
 
@@ -84,12 +118,16 @@ class Judge:
     语义分叉点刻意不统一(模块头注 #2)。"""
 
     def __init__(self, url: str, model: str, sys_prompt: str, build_user,
-                 timeout: int = JUDGE_TIMEOUT, api_key: str = ""):
+                 timeout: int = JUDGE_TIMEOUT, api_key: str = "",
+                 max_tokens: int | None = None, extra_body: dict | None = None):
         self.url, self.model = url, model
         self.sys_prompt = sys_prompt
         self.build_user = build_user
         self.timeout = timeout
         self.api_key = api_key
+        # F2: 默认 64; 构造参数优先于 env, 便于测试与调用侧覆盖。
+        self.max_tokens = max_tokens if max_tokens is not None else JUDGE_MAX_TOKENS
+        self.extra_body = extra_body if extra_body is not None else _judge_extra_body()
         # calls/errors/latencies 经 ThreadPoolExecutor(JUDGE_WORKERS) 并发更新,
         # += 非原子, 加锁防少计(review C7)
         self._lock = threading.Lock()
@@ -108,24 +146,33 @@ class Judge:
         for attempt in (1, 2):
             t0 = time.time()
             try:
+                payload = {"model": self.model,
+                           "messages": [{"role": "system", "content": self.sys_prompt},
+                                        {"role": "user", "content": user}],
+                           "temperature": 0, "max_tokens": self.max_tokens}
+                payload.update(self.extra_body)
                 r = requests.post(
-                    self.url,
-                    json={"model": self.model,
-                          "messages": [{"role": "system", "content": self.sys_prompt},
-                                       {"role": "user", "content": user}],
-                          "temperature": 0, "max_tokens": 8},
+                    self.url, json=payload,
                     headers=self._headers(),
                     timeout=self.timeout, proxies={"http": None, "https": None})
                 r.raise_for_status()
-                raw = r.json()["choices"][0]["message"]["content"]
+                choice = r.json()["choices"][0]
+                raw = choice["message"].get("content") or ""
+                finish = choice.get("finish_reason")
                 dt = time.time() - t0
                 with self._lock:
                     self.calls += 1
                     self.latencies.append(dt)
-                m = re.search(r"0*(\d+(?:\.\d+)?|\.\d+)", raw.strip())
-                if m:
-                    return min(max(float(m.group(1)), 0.0), 1.0), raw, None
-                last_err = f"unparseable:{raw!r}"
+                if not raw.strip():
+                    # 空 content 是协议级失败(常见于 reasoning 吃满 max_tokens):
+                    # 返回 None 会让 score_pool 判"全 None"并降级, 不伪装成 0 分。
+                    last_err = f"empty_content(finish={finish})"
+                else:
+                    m = re.search(r"0*(\d+(?:\.\d+)?|\.\d+)", raw.strip())
+                    if m:
+                        return min(max(float(m.group(1)), 0.0), 1.0), raw, None
+                    last_err = (f"truncated(finish={finish}):unparseable:{raw!r}"
+                                if finish == "length" else f"unparseable:{raw!r}")
             except Exception as e:  # noqa: BLE001
                 with self._lock:
                     self.errors += 1
@@ -259,6 +306,10 @@ def score_pool(judge: "Judge", question: str, candidates: list[dict],
         for r in ex.map(one, candidates):
             out.append(r)
     emit_jev(stage, out)
-    if out and all((r["err"] or "").startswith("judge_down") for r in out):
-        raise JudgeDown(f"all {len(out)} candidates judge_down: {out[0]['err'][:120]}")
+    # F2: 不只"全 judge_down"才算失败。全候选 jev 为 None(空 content/不可解析)
+    # 同样说明这一轮没有任何有效判分, 必须走降级语义; 否则调用侧会以
+    # degraded=False 返回纯 BM25, 用户无法区分"SAG2 生效但没收益"与"裁判没工作"。
+    if out and all(r["jev"] is None for r in out):
+        first = next((r["err"] for r in out if r["err"]), "")
+        raise JudgeDown(f"all {len(out)} candidates unscored: {first[:120]}")
     return out

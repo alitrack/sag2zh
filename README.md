@@ -20,11 +20,11 @@ MuSiQue / 2WikiMultiHopQA / HotpotQA 上拿到 R@10 86.62 / 97.43 / 99.00,且建
 
 | | SAG2 原版 | 本 PoC |
 |---|---|---|
-| 词法索引 | SQLite FTS5(内存/文件库) | DuckDB + duckdb-tantivy **持久 mmap 索引**(chinese/jieba,AND 语义) |
+| 词法索引 | SQLite FTS5(内存/文件库) | DuckDB + duckdb-tantivy **持久 mmap 索引**(chinese/jieba;L0 用 token-AND) |
 | 裁判 JEV | 论文托管的 hosted JEV 端点 | **本地化:任意 OpenAI 兼容端点**(`JUDGE_BASE_URL` + `JUDGE_MODEL` 环境变量,默认留空) |
 | 扩展循环 | BM25→expansion_terms→retrieve→JEV,判分含 evidence 配对语义 | 结构相同;**判分简化为单候选 0~1 概率**(PoC 级简化) |
 | 语料 | MuSiQue 等英文基准 | 100 段合成中文语料(10 条多跳链 × 2-3 段 + 76 干扰段,10 个问题) |
-| 查询语义 | OR 合并(至多 80 token) | **AND**(jieba 分词后全词须同时出现)→ 必须配回退阶梯 |
+| 查询语义 | OR 合并(至多 80 token) | **token-AND**(jieba 分词后用空格连接,空格分隔的词须同时出现;无空格 CJK 串在 duckdb-tantivy v0.4.1+ 会被扩展 OR 预切分,所以 L0 必须先分词)→ 必须配回退阶梯 |
 
 ## 架构
 
@@ -41,7 +41,7 @@ sag2zh.py build
         │
         ▼
 sag2zh.py search "<问题>"
-  hop0  回退阶梯 L0(原文)→L1(去停用词/单字)→L2(最稀有2词各查)→L3/L4
+  hop0  回退阶梯 L0(token-AND:jieba 分词后空格连接)→L1(去停用词/单字)→L2(最稀有2词各查)→L3/L4
         → tantivy AND top10 → JEV 裁判逐段判分(上下文空)
   hop1  种子 = JEV>0 的 top2 未扩展段
         扩展词 = 种子 jieba 分词 TF·IDF × (0.5+0.5·jev/max_jev)
@@ -92,6 +92,8 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 | `TANTIVY_EXT_PATH` | 无(必设) | 本地构建的 `tantivy.duckdb_extension` 路径 |
 | `JUDGE_BASE_URL` | 空 | OpenAI 兼容 base(如 `http://host:port/v1`);空→裁判不可用,search 降级纯 BM25 |
 | `JUDGE_MODEL` | 空 | 裁判模型名;空→同上 |
+| `JUDGE_MAX_TOKENS` | `64` | 裁判 `max_tokens`;reasoning 模型会先吃 reasoning token,8 会返回空 content |
+| `JUDGE_EXTRA_JSON` | 空 | 透传到裁判请求体的 JSON 对象,如 `{"chat_template_kwargs":{"enable_thinking":false}}`;空 content 会按失败降级,不再静默 |
 | `SAG2ZH_INDEX_DIR` | `./index` | tantivy 持久索引目录(相对当前工作目录) |
 | `SAG2ZH_RUNS_DIR` | `./runs` | 审计/结果输出目录(相对当前工作目录) |
 | `SAG2ZH_CORPUS` | `data/corpus.json` | 语料路径 |
@@ -131,11 +133,16 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 > 复现说明:裁判是**你配置的任何 OpenAI 兼容端点**,模型不同判分会有差异;
 > 上表数字来自开发机上的一个私有内网端点(不随仓库发布)。结论方向(扩展能找回
 > 纯 BM25 丢掉的二跳段)在 PoC 级语料上是稳健的,数字本身不要外推。
+> 环境指纹缺失时不要引用数字:2026-12-10 复审在 duckdb-tantivy v0.4.3 上复现,
+> 纯 BM25 基线也是 0.533;换 qwen4-35b 作裁判时扩展不触发(裁判给桥接段 0),
+> SAG2 与基线同为 0.533 —— 收益依赖裁判判分,不是无条件成立。
 
 ## 诚实边界
 
-1. **AND 语义召回窄**:中文长查询原文直传几乎必 0 命中(实测 10/10),全靠回退阶梯
-   (L2=最稀有 2 词各查是启发式);查询词极多时阶梯也可能失败。
+1. **token-AND 召回窄**:中文长查询用 jieba token 空格连接后几乎必 0 命中(实测 10/10),
+   全靠回退阶梯(L2=最稀有 2 词各查是启发式);查询词极多时阶梯也可能失败。
+   ⚠️ 不要把无空格原文直接交给 duckdb-tantivy v0.4.1+ ——扩展会把 CJK 连续串预切成
+   `(t1 OR t2 ...)`,L0 变成 OR 全库召回、阶梯永不触发(2026-12-10 复审 F1)。
 2. **分词器不对齐**:索引侧 jieba-rs 与 Python 侧 jieba 词表不同(如 `陈默于` 粘连),
    省市区去后缀 / 2 字前缀变体是**补丁不是根治**;根治需两侧统一分词器。
 3. **单候选裁判的冗余误判**:C10 的二跳段(滨江区→钱塘江)在上下文已含其余 gold 段时被判 0
@@ -143,6 +150,9 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 4. **合成语料**:100 docs / 10 题,结论是 PoC 级(循环跑通 + 方向性收益),无统计显著性;
    在真实中文基准(如 SAG-Benchmark 的数据集)上未验证。
 5. **裁判是运行时依赖**:端点挂 / 未配置 → 自动降级纯 BM25(=基线),无扩展收益,审计如实记录。
+   reasoning 型端点需设 `JUDGE_EXTRA_JSON='{"chat_template_kwargs":{"enable_thinking":false}}'`
+   (或等价参数);否则 `max_tokens` 会被 reasoning 吃空,所有候选无有效判分 → 现在会标
+   `degraded`(空 content/全 None),不再静默。
 6. **扩展未覆盖 SAG2 全部细节**:判分简化、OR→AND、frontier 取 JEV>0 的 top2 等均为 PoC 选择。
 
 ## 仓库布局

@@ -4,7 +4,7 @@
 对标 SAG-Wiki(sag2zh 引擎的产品化): 加文件夹→本地索引(零 LLM, 毫秒级)→
   search  快速搜索: BM25 回退阶梯(零 LLM)
   deep    深度搜索: SAG2 多跳(扩展词 + JEV 裁判, 需 LLM 端点)
-  ask     Q&A: 检索→LLM 作答, 带 [n] 引文(path+offset 可定位原文)
+  ask     Q&A: 检索→LLM 作答, 带 [n] 引文(path+offset;offset 指向抽取正文)
   serve   HTTP API(agent/远端共享同一索引)
   remote  瘦客户端(本机无 tantivy 扩展时, 访问远端 serve)
   info    库状态
@@ -35,7 +35,6 @@ import html as _html
 import json
 import os
 import re
-import shutil
 import sys
 import time
 from datetime import datetime
@@ -78,7 +77,7 @@ from sag_core import (  # noqa: E402
     INITIAL_TOP_K, EXPAND_MAX_NEW, EXPAND_ROUNDS, SEED_K,
     STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
     build_query_terms, interleave_new, frontier_ids as pick_frontier,
-    score_pool, load_index_safely,
+    score_pool, load_index_safely, query_token_string,
 )
 from sag_core import Judge as _CoreJudge  # noqa: E402
 
@@ -135,6 +134,7 @@ _RE_MD_FENCE_MARK = re.compile(r"^```.*$", re.M)
 _RE_HTML_BLOCK = re.compile(r"<(script|style|nav|footer|head)[^>]*>.*?</\1>", re.I | re.S)
 _RE_HTML_TAG = re.compile(r"<[^>]+>")
 _RE_WS = re.compile(r"\n{3,}")
+_RE_PARA = re.compile(r"[^\n]+(?:\n(?!\n)[^\n]*)*")
 
 
 def extract_text(path: Path, ext: str) -> str:
@@ -147,42 +147,55 @@ def extract_text(path: Path, ext: str) -> str:
         raw = _RE_MD_FENCE_MARK.sub("", raw)
         raw = _RE_MD_LINK.sub(lambda m: m.group(1), raw)
         raw = re.sub(r"^#{1,6}\s*", "", raw, flags=re.M)
-        raw = re.sub(r"[*_`|>]+", "", raw)
+        # F4: 只去掉成对的强调标记, 不再 `[*_`|>]+` 一刀切——
+        # duckdb_tantivy / SAGWIKI_TOKEN 这类标识符必须逐字保留。
+        raw = re.sub(r"\*\*(.+?)\*\*", r"\1", raw)
+        raw = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"\1", raw)
+        raw = re.sub(r"(?<![\w_])__(?!\s)(.+?)(?<!\s)__(?![\w_])", r"\1", raw)
+        raw = re.sub(r"(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w_])", r"\1", raw)
+        raw = re.sub(r"`([^`\n]*)`", r"\1", raw)
+        raw = re.sub(r"^\s*>\s?", "", raw, flags=re.M)
+        raw = re.sub(r"^\s*[-+*]\s+", "", raw, flags=re.M)
+        # 表格竖线换成空格: 保留相邻单元格文本, 不再粘连
+        raw = raw.replace("|", " ")
     raw = raw.replace("\r", "")
     raw = _RE_WS.sub("\n\n", raw)
     return raw.strip()
 
 
-def chunk_text(text: str) -> list[str]:
-    """段落→句子累积切块(目标 CHUNK_TARGET, 硬切 CHUNK_MAX)。"""
-    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    chunks: list[str] = []
-    buf = ""
-    for p in paras:
-        if len(p) > CHUNK_MAX:
-            # 巨型段: 按句子硬切
-            if buf:
-                chunks.append(buf)
-                buf = ""
-            sent, cur = [], ""
-            for s in re.split(r"(?<=[。！？!?；;])", p):
-                if len(cur) + len(s) > CHUNK_MAX and cur:
-                    sent.append(cur)
-                    cur = s
-                else:
-                    cur += s
-            if cur:
-                sent.append(cur)
-            chunks.extend([s.strip() for s in sent if s.strip()])
-            continue
-        if len(buf) + len(p) + 1 > CHUNK_TARGET and buf:
-            chunks.append(buf)
-            buf = p
-        else:
-            buf = f"{buf}\n{p}" if buf else p
-    if buf:
-        chunks.append(buf)
-    return [c for c in chunks if len(c) >= CHUNK_MIN]
+def _span_paragraphs(text: str) -> list[tuple[int, int]]:
+    """非空段落的 [start, end) 区间(段落间空行分隔)。"""
+    spans = []
+    for m in _RE_PARA.finditer(text):
+        raw = m.group(0)
+        s = m.start() + (len(raw) - len(raw.lstrip("\n ")))
+        e = m.end() - (len(raw) - len(raw.rstrip("\n ")))
+        if e > s:
+            spans.append((s, e))
+    return spans
+
+
+def _split_long_paragraph(text: str, s: int, e: int) -> list[tuple[str, int]]:
+    """超长段落按 CHUNK_MAX 硬切(优先句末)。"""
+    out = []
+    start, rest = s, text[s:e]
+    while rest:
+        piece = rest[:CHUNK_MAX]
+        cut = len(piece)
+        if len(piece) == CHUNK_MAX:
+            last = None
+            for mm in re.finditer(r"[。！？!?；;]", piece):
+                last = mm
+            if last and last.end() > CHUNK_MAX * 0.5:
+                cut = last.end()
+        raw = rest[:cut]
+        lead = len(raw) - len(raw.lstrip("\n "))
+        body = raw[lead:].rstrip("\n ")
+        if body:
+            out.append((body, start + lead))
+        start += cut
+        rest = rest[cut:]
+    return out
 
 
 def scan_source(src: Path, exts: list[str]) -> dict[str, str]:
@@ -272,6 +285,11 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
         # terms(df 表, chunk 粒度, jieba 分词)
         con.execute("DELETE FROM terms")
         n_chunks = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        if new_hashes and n_chunks == 0:
+            # F3: 有文件但 0 块 = 抽取全空(或切块逻辑错误), 必须可见;
+            # 旧的静默成功会让用户以为库建好了。
+            print(f"[warn] 摄入 {len(new_hashes)} 个文件但产生 0 个可索引块: "
+                  f"检查文件是否为空/编码错误 (src={src})", file=sys.stderr)
         df: dict[str, int] = {}
         for (body,) in con.execute("SELECT body FROM chunks").fetchall():
             for t in set(jieba_tokens(body)):
@@ -318,33 +336,35 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
 
 
 def _chunks_with_offsets(text: str) -> list[tuple[str, int]]:
-    """切块 + 每块在提取正文中的字符偏移(引文定位)。段落按 \n\n 正则定位。"""
+    """切块 + 每块在提取正文中的字符偏移(引文定位)。
+
+    F3(2026-12-10 复审): 旧实现按段输出, 末尾 `len >= CHUNK_MIN` 会把短段落
+    直接丢掉——5 条短事实可建出 0 块空库。现按 CHUNK_TARGET 合并相邻段落,
+    超长段落按 CHUNK_MAX 硬切; 不再丢弃任何非空内容, offset 仍指向本函数
+    输入 text 的起点(引文为抽取正文坐标, 不是原文件坐标)。
+    """
+    spans = _span_paragraphs(text)
     out: list[tuple[str, int]] = []
-    for m in re.finditer(r"[^\n]+(?:\n(?!\n)[^\n]*)*", text):
-        raw = m.group(0)
-        ps = raw.strip()
-        off = m.start() + (len(raw) - len(raw.lstrip("\n ")))
-        if not ps:
+    i = 0
+    while i < len(spans):
+        s, e = spans[i]
+        if e - s > CHUNK_MAX:
+            out.extend(_split_long_paragraph(text, s, e))
+            i += 1
             continue
-        if len(ps) > CHUNK_MAX:
-            start, rest = off, ps
-            while rest:
-                piece = rest[:CHUNK_MAX]
-                cut = len(piece)
-                if len(piece) == CHUNK_MAX:
-                    last = None
-                    for mm in re.finditer(r"[。！？!?；;]", piece):
-                        last = mm
-                    if last and last.end() > CHUNK_MAX * 0.5:
-                        cut = last.end()
-                c = piece[:cut].strip()
-                if c:
-                    out.append((c, start + (len(piece[:cut]) - len(piece[:cut].lstrip()))))
-                start += cut
-                rest = rest[cut:]
-            continue
-        out.append((ps, off))
-    return [(c, o) for c, o in out if len(c) >= CHUNK_MIN]
+        j = i
+        # 合并相邻段落, 直到 CHUNK_TARGET(不超 CHUNK_MAX); 单段短也保留。
+        while (j + 1 < len(spans)
+               and spans[j + 1][1] - s <= CHUNK_TARGET
+               and spans[j + 1][1] - s <= CHUNK_MAX):
+            j += 1
+        raw = text[s:spans[j][1]]
+        lead = len(raw) - len(raw.lstrip("\n "))
+        body = raw[lead:].rstrip("\n ")
+        if body:
+            out.append((body, s + lead))
+        i = j + 1
+    return out
 
 
 def ensure_index_loaded(kb_dir: str):
@@ -394,17 +414,16 @@ def ladder_search(con, query: str, df: dict[str, int], n_docs: int):
         attempts.append({"level": label, "query": " ".join(toks), "hits": len(hits)})
         return hits
 
-    # L0 优先用原始 query(保持与既有基线完全一致的 BM25 行为)。
-    # 但 tantivy 查询解析器会把反引号/括号等特殊字符当运算符, 含代码符号的
-    # 自然语言问法(如 "运行 `foo.lua`")会触发 Syntax Error 整查询崩溃、/search
-    # 返回 error。仅在原文解析失败时回退到 jieba 分词 token(只含中英文/数字,
-    # 解析器安全; BM25 本是 token 级, 语义等价)。正常查询走原文, 零行为变化。
+    # L0: token-AND(空格连接 jieba token),不是原文直传。
+    # duckdb-tantivy v0.4.1+ 会把无空格的 CJK 连续串预切成 (t1 OR t2 ...);
+    # 原文直传会让"如何对局域网暴露并鉴权"这类问题 OR 命中全库,knowledge
+    # 库 ask 只拿到 1 个错块(F1, 2026-12-10 复审)。token-AND 在 v0.3.0 /
+    # v0.4.x 上语义一致,且反引号等特殊字符先被 jieba 过滤,不再触发 Syntax Error。
+    l0_query = query_token_string(tokens) or query
     try:
-        hits = q([query])
-        l0_query = query
+        hits = q([l0_query])
     except Exception:
-        hits = q(tokens) if tokens else []
-        l0_query = " ".join(tokens) or query
+        hits = []
     attempts.append({"level": "L0", "query": l0_query, "hits": len(hits)})
     if hits:
         return hits, attempts
