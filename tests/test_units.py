@@ -6,6 +6,7 @@ sagwiki 文件库的进程内二次连接会挂起(扩展 bug, 见 conftest 头�
 import threading
 
 import pytest
+import requests
 
 import sag2zh
 import sag_core
@@ -153,6 +154,19 @@ def test_extract_text_preserves_identifiers(tmp_path):
     assert "**" not in txt and "[链接]" not in txt and "粗体" in txt
 
 
+def test_embed_sends_bearer_key(monkeypatch):
+    # F8: 需要鉴权的 embeddings 端点(gpt-load 类)必须带 Bearer。
+    from conftest import EMB_AUTH_URL
+
+    monkeypatch.setattr(sagwiki, "EMB_API_KEY", "test-emb-key")
+    vecs = sagwiki._embed(["测试"], url=EMB_AUTH_URL)
+    assert len(vecs) == 1 and len(vecs[0]) == 1024
+
+    monkeypatch.setattr(sagwiki, "EMB_API_KEY", "wrong-key")
+    with pytest.raises(requests.HTTPError):   # 401
+        sagwiki._embed(["测试"], url=EMB_AUTH_URL)
+
+
 def test_judge_down_is_shared_exception():
     # 两侧 JudgeDown 必须是同一类(sag_core 共享), 否则 except 捕获失效
     assert sag2zh.JudgeDown is sag_core.JudgeDown
@@ -192,6 +206,15 @@ def test_load_index_safely_tolerates_only_registration_conflict():
 
     with pytest.raises(RuntimeError):
         sag_core.load_index_safely(_BrokenCon(), "sag2zh", "/nonexistent")
+
+    # F10: "Conflicting lock" 不是良性注册冲突, 不能吞
+    class _LockCon(_Con):
+        def execute(self, sql, params=None):
+            raise RuntimeError("IO Error: Could not set lock on file; "
+                               "Conflicting lock is held in PID 123")
+
+    with pytest.raises(RuntimeError):
+        sag_core.load_index_safely(_LockCon(), "sag2zh", "/nonexistent")
 
     # 正常路径: 无异常 → 直接通过
     sag_core.load_index_safely(_Con(), "sag2zh", "/nonexistent")

@@ -251,7 +251,15 @@ def load_index_safely(con, index_name: str, index_path):
             [str(index_path)])
     except Exception as e:  # noqa: BLE001 — 良性冲突容忍, 其余抛出
         msg = str(e).lower()
-        if "conflict" not in msg and "already registered" not in msg:
+        # F10: 不能把任意含 "conflict" 的错误都当良性——DuckDB 的
+        # "Conflicting lock" 也含 conflict, 被吞掉会变成后续查询的裸错。
+        benign = ("already registered" in msg
+                  or "conflict on registration" in msg
+                  or "registration conflict" in msg
+                  or "conflict when registering" in msg
+                  or "index conflict" in msg
+                  or "catalog conflict" in msg)
+        if not benign:
             raise
 
 

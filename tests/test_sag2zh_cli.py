@@ -71,6 +71,13 @@ def test_l0_token_and_falls_through(tmp_path, built):
 
 
 # ---------------------------------------------------------------- 多跳管道
+def test_search_reports_no_expansion(tmp_path, built):
+    # F9: 裁判全判 0/无种子时, CLI 显示 rounds=0, 不能只报 degraded=False
+    r = run_cli("sag2zh.py", ["search", "补充说明"], env=built)
+    assert r.returncode == 0, r.stderr
+    assert "expand: rounds=0" in r.stdout
+
+
 def test_round_robin_interleave(tmp_path, built):
     # review #1: 旧实现按词序塞 dict 再截断 → 首词 ≥10 命中时后续词全部饿死;
     # 现按「各词第 rank 名」交错。查询 "SEED 记载" 不含桥接词(否则被 qset 排除)。

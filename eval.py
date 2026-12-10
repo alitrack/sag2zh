@@ -122,6 +122,10 @@ def main():
             "sag2_top5_texts": [texts[i] for i in sres["final_top5"]],
             "sag2_initial_top10": sres["initial_top10"],
             "sag2_degraded": sres["degraded"],
+            "expansion_rounds": sres.get("expansion_rounds", 0),
+            "seed_ids": sres.get("seed_ids", []),
+            "new_candidates": sres.get("new_candidates", 0),
+            "expansion_skipped": sres.get("expansion_skipped", ""),
             "judge_calls": j_calls, "judge_errors": j_errors,
             "judge_latencies": [round(x, 3) for x in j_lats],
             "recall5_baseline": recall5(q["gold"], b_top5),
@@ -148,6 +152,10 @@ def main():
     # ---------------- 汇总
     ps = list(done.values())
     n = len(ps)
+    if n == 0:
+        print("[warn] 没有可评问题(语料 questions 为空或 --quick 未命中 C1)",
+              file=sys.stderr)
+        return
     avg_rec_base = sum(p["recall5_baseline"] for p in ps) / n
     avg_rec_sag2 = sum(p["recall5_sag2"] for p in ps) / n
 
@@ -195,6 +203,8 @@ def main():
             "calls": total_judge_calls, "errors": total_judge_errors,
             "avg_latency_s": round(sum(latencies) / max(1, len(latencies)), 3),
             "degraded_questions": [p["qid"] for p in ps if p["sag2_degraded"]],
+            "zero_expansion_questions": [p["qid"] for p in ps
+                                         if not p.get("expansion_rounds")],
         },
         "run_dir": str(run_dir),
     }
@@ -207,7 +217,8 @@ def main():
              f"- run: `{run_dir}`",
              f"- 问题数: {n} | 裁判调用: {total_judge_calls} | 裁判错误: {total_judge_errors} | "
              f"平均延迟: {summary['judge']['avg_latency_s']}s | "
-             f"降级问题: {summary['judge']['degraded_questions'] or '无'}", "",
+             f"降级问题: {summary['judge']['degraded_questions'] or '无'} | "
+             f"未扩展: {summary['judge']['zero_expansion_questions'] or '无'}", "",
              "| qid | 问题 | 跳数 | gold | 基线 top5 | 基线 Recall@5 | SAG2 top5 | SAG2 Recall@5 |",
              "|---|---|---|---|---|---|---|---|"]
     for p in ps:

@@ -41,6 +41,7 @@ export JUDGE_MODEL=Qwen3.8-Flash-Next-Sushi-2.6bpw
 export JUDGE_MAX_TOKENS=64
 export JUDGE_EXTRA_JSON='{"chat_template_kwargs":{"enable_thinking":false}}'
 # ask 可另指: export ASK_BASE_URL=... ASK_MODEL=...
+# 嵌入端点需要鉴权时(如 gpt-load): export EMB_API_KEY=... (默认复用 LLM_API_KEY)
 
 python3 sagwiki.py build <kb_dir> <source_folder> [--ext .md,.txt,.html,.htm]
 python3 sagwiki.py info <kb_dir>
@@ -54,11 +55,17 @@ python3 sagwiki.py remote http://host:port search|deep|ask "查询" [--k 5]
 **serve 安全**：默认仅绑 `127.0.0.1`；对局域网暴露用 `--host 0.0.0.0` 并设
 `SAGWIKI_TOKEN`（Bearer 鉴权，`remote` 客户端自动携带同环境变量 token；未设 token
 对外绑定会打告警）。响应不再带通配 CORS 头。
+**单库单写连接**：serve 运行时持有 `wiki.duckdb` 写锁，本地 `search/info/emb/build`
+会报“库被其他进程占用”。此时用 `remote`/HTTP 接口，或先停 serve；这是 DuckDB
+文件锁语义，不是 bug。
 
 摄入支持 `.md .txt .html .htm`（默认），自动跳过隐藏目录/`__pycache__`/>2MB 文件；
 HTML 去 script/style/nav 与标签、md 去 fence/链接语法/标题井号。
-**增量**：manifest.json 按 sha1 追踪，只重建 added/changed/removed 的文件（块级幂等，
-重复 build 不产生重复块）。
+**增量写入（chunk 行）**：manifest.json 按 sha1 追踪，`chunks` 表只重写
+added/changed/removed 的文件（块级幂等，重复 build 不产生重复块）。
+⚠️ **tantivy 索引与 terms df 目前每次 build 全量重建**（扩展没有增量 API）；大库改一个
+文件也会重建全部块的索引，成本随库规模线性增长。`_docs` 是建索引用的临时表，成功后即删，
+不会在 `wiki.duckdb` 里留第二份正文。
 
 ## 库结构（<kb_dir>/）
 - `wiki.duckdb` — `chunks(chunk_id, path, "offset", "length", body)` + `terms(term, df)` + `meta`

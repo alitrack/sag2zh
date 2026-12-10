@@ -59,10 +59,16 @@ ASK_URL = f"{ASK_BASE_URL.rstrip('/')}/chat/completions" if ASK_BASE_URL else ""
 EMB_URL = os.environ.get("EMB_BASE_URL", "").strip()   # 完整端点, 如 http://127.0.0.1:8767/v1/embeddings
 EMB_MODEL = os.environ.get("EMB_MODEL", "bge-m3").strip()
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "").strip()   # 裁判/答题端点需要鉴权时(如 gpt-load :3001)
+# F8: 嵌入端点也常需 Bearer(如 gpt-load); 默认复用 LLM_API_KEY, 可用 EMB_API_KEY 覆盖。
+EMB_API_KEY = os.environ.get("EMB_API_KEY", LLM_API_KEY).strip()
 
 
 def _llm_headers():
     return {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
+
+
+def _emb_headers():
+    return {"Authorization": f"Bearer {EMB_API_KEY}"} if EMB_API_KEY else {}
 
 INDEX_NAME = "wiki"
 CHUNK_TARGET = 400        # 目标块长(字符)
@@ -119,6 +125,26 @@ def die(msg: str):
     """仅限 CLI 入口使用: 打印错误并退出。库函数请改用 raise KBError(msg)。"""
     print(f"ERROR: {msg}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def _connect_db(path, *, read_only: bool = False, config: dict | None = None):
+    """打开 DuckDB 文件库; 把跨进程文件锁冲突翻译成可操作的 KBError。
+
+    serve 持有读写连接时, 本地 search/info/emb/build 都会拿到
+    "Could not set lock ... Conflicting lock"; 旧实现直接抛原始 IOException
+    (traceback), 用户不知道是 serve 占着库(F6, 2026-12-10 复审)。
+    """
+    try:
+        return duckdb.connect(str(path), read_only=read_only,
+                              config=config or {})
+    except Exception as e:  # noqa: BLE001 — 只翻译锁冲突, 其余原样抛
+        msg = str(e).lower()
+        if "could not set lock" in msg or "conflicting lock" in msg:
+            raise KBError(
+                f"库被其他进程占用(常见: serve 正在运行): {path}。"
+                "请改用 `sagwiki.py remote <serve_url> ...` / HTTP 接口, "
+                "或先停 serve; 同一库不能同时开两个写连接。") from e
+        raise
 
 
 def _new_run_tag() -> str:
@@ -260,7 +286,7 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
     changed = sorted(k for k in set(new_hashes) & set(old) if old[k] != new_hashes[k])
     removed = sorted(set(old) - set(new_hashes))
 
-    con = duckdb.connect(str(P["db"]), config={"allow_unsigned_extensions": "true"})
+    con = _connect_db(P["db"], config={"allow_unsigned_extensions": "true"})
     # 事务边界(review #12): DB 阶段(chunks/terms/meta)整体一个事务——中途崩溃
     # 全部回滚, DB 保持旧状态, 与旧 tantivy 索引一致(旧索引引用旧块, 仍有效)。
     # 索引重建/manifest 写入在 COMMIT 之后(文件系统副作用, 无法随 DB 回滚),
@@ -314,9 +340,11 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
     t1 = time.time()
     r = con.execute(
         f"SELECT * FROM tantivy_create_index('{INDEX_NAME}', '_docs', "
-        f"id_column:='doc_id', text_column:='body', language:='chinese', "
+        " id_column:='doc_id', text_column:='body', language:='chinese', "
         f"path:='{P['index_dir']}')").fetchall()
     build_ms = (time.time() - t1) * 1000
+    # F7: _docs 只是建索引的临时表; 常驻会让 wiki.duckdb 存两份正文(约 2x)。
+    con.execute("DROP TABLE IF EXISTS _docs")
     n_terms = con.execute("SELECT count(*) FROM terms").fetchone()[0]
     con.close()
 
@@ -371,6 +399,8 @@ def ensure_index_loaded(kb_dir: str):
     P = _kb_paths(kb_dir)
     if not EXT_PATH:
         raise KBError("TANTIVY_EXT_PATH 未设置")
+    if not P["db"].exists():
+        raise KBError(f"库不存在(先 build): {P['db']}")
     # 脏标记告警(review #12): 所有检索路径(search/deep/ask/hybrid/serve)都经本
     # 函数开连接——BUILDING 存在 = 上次 build 未完成, chunks/索引可能不一致,
     # 重跑 build 可修复。stderr 告警不污染 --json stdout; 半状态不再静默。
@@ -378,8 +408,7 @@ def ensure_index_loaded(kb_dir: str):
         print(f"[warn] BUILDING 标记存在: 上次 build 未完成, 数据与索引可能不一致; "
               f"重跑 build 可修复 ({P['building']})", file=sys.stderr)
     # 注: 不能 read_only —— tantivy_load_index 会写 mmap 锁文件, RO 下会挂起
-    con = duckdb.connect(str(P["db"]),
-                         config={"allow_unsigned_extensions": "true"})
+    con = _connect_db(P["db"], config={"allow_unsigned_extensions": "true"})
     con.execute(f"LOAD '{EXT_PATH}'")
     # N-P1-3: 统一走 sag_core.load_index_safely(与 sag2zh 同策略);
     # 非良性冲突抛出 KBError(serve 转 500, CLI 转退出码 1)
@@ -570,8 +599,12 @@ def deep_search(kb_dir: str, question: str, k: int = 5, con=None) -> dict:
                "mode": "deep(sag2,subq)" if not judge or judge["errors"] == 0
                else "deep(sag2,subq,partial)",
                "degraded": any(r["degraded"] for r in sub_results),
+               "expansion_rounds": sum(r.get("expansion_rounds", 0) for r in sub_results),
+               "new_candidates": sum(r.get("new_candidates", 0) for r in sub_results),
+               "seed_ids": sorted({i for r in sub_results for i in r.get("seed_ids", [])}),
                "sub_questions": subs, "results": merged, "judge": judge,
-               "audit": str(audit / "audit.jsonl")}
+               "audit": str(audit / "audit.jsonl"),
+               "sub_audits": [r.get("audit") for r in sub_results if r.get("audit")]}
     finally:
         if own:
             con.close()
@@ -592,6 +625,10 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
     texts = {r[0]: r[1] for r in con.execute("SELECT chunk_id, body FROM chunks").fetchall()}
     judge = Judge(JUDGE_URL, JUDGE_MODEL) if (JUDGE_URL and JUDGE_MODEL) else None
     degraded = judge is None
+    expansion_rounds = 0
+    seed_ids: list[int] = []
+    new_candidates = 0
+    expansion_skipped = ""
     audit = P["runs"] / _new_run_tag()
     audit.mkdir(parents=True, exist_ok=True)
     af = open(audit / "audit.jsonl", "w", encoding="utf-8")
@@ -621,6 +658,7 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
 
         if judge is None:
             top = final_rank()[:k]
+            expansion_skipped = "judge_unavailable"
             emit("degraded", reason="judge_unavailable", mode="pure_bm25")
         else:
             def emit_jev(stage, results):
@@ -637,18 +675,23 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
                 for r in scored:
                     pool[r["id"]]["jev"] = r["jev"]
                 frontier_ids = pick_frontier(scored, SEED_K)
+                seed_ids = list(frontier_ids)
+                if not frontier_ids:
+                    expansion_skipped = "no_evidence_seed"
                 context_texts = [texts[i] for i in frontier_ids]
                 expanded = set()
                 for hop in range(1, EXPAND_ROUNDS + 1):
                     frontier = [{**pool[i], "text": texts[i]}
                                 for i in frontier_ids if i not in expanded]
                     if not frontier:
+                        expansion_skipped = "no_frontier"
                         break
                     expanded.update(frontier_ids)
                     terms = expansion_terms(jieba_tokens(question), frontier, df, n_docs)
                     emit("expand_terms", hop=hop,
                          terms=[t["term"] for t in terms])
                     if not terms:
+                        expansion_skipped = "no_terms"
                         break
                     query_terms = build_query_terms(terms)
                     # 逐词检索 + attributed 过滤(首词优先) + 真 round-robin 交错(sag_core)
@@ -669,16 +712,22 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
                         seen.add(c["id"])
                     if not new_list:
                         break
+                    expansion_rounds += 1
+                    new_candidates += len(new_list)
                     context = "\n".join(context_texts)
                     scored = score_pool(judge, question, new_list, texts,
                                         context, f"hop{hop}", emit_jev)
                     for r in scored:
                         pool[r["id"]]["jev"] = r["jev"]
                     frontier_ids = pick_frontier(scored, SEED_K)
+                    if frontier_ids:
+                        seed_ids = list(frontier_ids)
                     if not frontier_ids:
                         break
                     context_texts = [texts[i] for i in frontier_ids]
             except (RuntimeError, JudgeDown) as e:
+                if not expansion_skipped:
+                    expansion_skipped = "judge_down"
                 emit("degraded", reason=str(e)[:200], mode="partial_bm25")
                 degraded = True
         top = final_rank()[:k]
@@ -693,6 +742,9 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
         emit("final", top=[{"id": c["id"], "jev": c["jev"], "hop": c["hop"]} for c in top])
         res = {"query": question, "mode": "deep(sag2)" if not degraded else "deep(degraded→bm25)",
                "degraded": degraded, "results": results,
+               "expansion_rounds": expansion_rounds,
+               "seed_ids": seed_ids, "new_candidates": new_candidates,
+               "expansion_skipped": expansion_skipped,
                "judge": {"calls": judge.calls, "errors": judge.errors} if judge else None}
         res["audit"] = str(audit / "audit.jsonl")
         return res
@@ -709,6 +761,7 @@ def _embed(texts, url=None, model=None) -> list[list[float]]:
         raise KBError("EMB_BASE_URL 未设置(完整 embeddings 端点, 如 http://127.0.0.1:8767/v1/embeddings)")
     r = requests.post(url, json={"model": model or EMB_MODEL,
                                  "input": texts},
+                      headers=_emb_headers(),
                       timeout=300, proxies={"http": None, "https": None})
     r.raise_for_status()
     d = r.json()["data"]
@@ -719,12 +772,14 @@ def _embed(texts, url=None, model=None) -> list[list[float]]:
 def build_emb(kb_dir: str, url: str | None = None, batch: int = 64) -> dict:
     """把库内 chunk 嵌入到 <kb_dir>/emb.duckdb (chunk_id, vector FLOAT[1024]); 增量幂等。"""
     P = _kb_paths(kb_dir)
+    if not P["db"].exists():
+        raise KBError(f"库不存在(先 build): {P['db']}")
     emb_db = P["kb"] / "emb.duckdb"
-    src = duckdb.connect(str(P["db"]), read_only=True,
-                         config={"allow_unsigned_extensions": "true"})
+    src = _connect_db(P["db"], read_only=True,
+                      config={"allow_unsigned_extensions": "true"})
     rows = src.execute("SELECT chunk_id, body FROM chunks ORDER BY chunk_id").fetchall()
     src.close()
-    dst = duckdb.connect(str(emb_db))
+    dst = _connect_db(emb_db)
     dst.execute("CREATE TABLE IF NOT EXISTS emb(chunk_id INTEGER PRIMARY KEY, vector FLOAT[1024])")
     done = {r[0] for r in dst.execute("SELECT chunk_id FROM emb").fetchall()}
     # 清理陈旧向量(review #8): 增量 build 删块后, 死 chunk_id 残留在 emb 表会占据
@@ -791,7 +846,7 @@ def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None,
         qv = _embed([query])[0]
         dim = len(qv)
         qlit = "[" + ",".join(repr(float(x)) for x in qv) + "]"
-        econ = duckdb.connect(str(emb_db), read_only=True)
+        econ = _connect_db(emb_db, read_only=True)
         vec_rows = econ.execute(
             f"SELECT chunk_id, array_distance(vector, {qlit}::FLOAT[{dim}]) d "
             f"FROM emb ORDER BY d LIMIT {k}").fetchall()
@@ -819,7 +874,7 @@ def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None,
                 results.append({"doc_id": row[0], "score": None, "path": row[1],
                                 "offset": row[2], "length": row[3], "text": row[4]})
         mode = "hybrid(bm25+vec-rrf)" + ("+neighbor" if neighbor else "")
-        return {"query": query, "mode": mode, "n_hits": len(bm25_ranks),
+        return {"query": query, "mode": mode, "n_hits": len(rrf),
                 "results": results}
     finally:
         if own:
@@ -838,7 +893,7 @@ def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
     blocks = []
     for i, r in enumerate(recs["results"], 1):
         blocks.append(f"[{i}] ({r['path']}@{r['offset']})\n{r['text'][:1500]}")
-    user = f"证据段:\n\n" + "\n\n".join(blocks) + f"\n\n问题:{question}\n\n请回答(引用标注 [n])。"
+    user = "证据段:\n\n" + "\n\n".join(blocks) + f"\n\n问题:{question}\n\n请回答(引用标注 [n])。"
     r = requests.post(ASK_URL,
                       json={"model": ASK_MODEL,
                             "messages": [{"role": "system", "content": ASK_SYS_STRICT if strict else ASK_SYS},
@@ -861,6 +916,11 @@ def print_hits(res: dict, as_json: bool = False):
         print(json.dumps(res, ensure_ascii=False, indent=1))
         return
     print(f"[{res['mode']}] query={res['query']}  hits={res.get('n_hits', '-')}")
+    if "expansion_rounds" in res:
+        print(f"  expand: rounds={res['expansion_rounds']} "
+              f"seeds={res.get('seed_ids', [])} new={res.get('new_candidates', 0)}"
+              + (f" skipped={res['expansion_skipped']}"
+                 if res.get("expansion_skipped") else ""))
     for i, r in enumerate(res["results"], 1):
         loc = f"{r['path']}@{r['offset']}"
         extra = ""
@@ -875,7 +935,7 @@ def cmd_info(kb_dir: str):
     P = _kb_paths(kb_dir)
     if not P["db"].exists():
         raise KBError(f"库不存在(先 build): {P['db']}")
-    con = duckdb.connect(str(P["db"]), read_only=True)
+    con = _connect_db(P["db"], read_only=True)
     meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
     con.close()
     # manifest 损坏容错(review #12 同族): info 是诊断命令, 半截 JSON 不应崩;
@@ -894,21 +954,6 @@ def cmd_info(kb_dir: str):
 
 
 # ---------------------------------------------------------------- serve / remote
-_SERVE = {}   # kb_dir -> {"con": conn} 进程内单连接复用(避免每请求新开连接+重复 load_index 锁竞争)
-
-
-def _serve_con(kb_dir: str):
-    key = str(Path(kb_dir).expanduser().resolve())
-    if key not in _SERVE:
-        con = ensure_index_loaded(kb_dir)
-        _SERVE[key] = {"con": con}
-    return _SERVE[key]["con"]
-
-
-def _serve_n_docs(kb_dir: str):
-    return _serve_con(kb_dir).execute("SELECT count(*) FROM chunks").fetchone()[0]
-
-
 def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from urllib.parse import urlparse, parse_qs
@@ -933,6 +978,19 @@ def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
             self.end_headers()
             self.wfile.write(body)
 
+        def _qint(self, q, key, default, lo=1, hi=200):
+            """F10: k 参数校验; 非法值返回 400, 不再 500 internal error。"""
+            raw = q.get(key, [str(default)])[0]
+            try:
+                v = int(raw)
+            except (TypeError, ValueError):
+                self._send(400, {"error": f"{key} 必须是整数(收到 {raw!r})"})
+                return None
+            if not lo <= v <= hi:
+                self._send(400, {"error": f"{key} 必须在 [{lo},{hi}] 之间"})
+                return None
+            return v
+
         def do_GET(self):
             if token and self.headers.get("Authorization", "") != f"Bearer {token}":
                 self._send(401, {"error": "unauthorized"}); return
@@ -948,31 +1006,44 @@ def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
                     if not query:
                         self._send(400, {"error": "missing ?q="}); return
                     if q.get("hybrid", ["0"])[0] in ("1", "true"):
-                        self._send(200, hybrid_search(kb, query,
-                                                      int(q.get("k", ["8"])[0]),
+                        k = self._qint(q, "k", 8)
+                        if k is None:
+                            return
+                        self._send(200, hybrid_search(kb, query, k,
                                                       con=shared["con"],
                                                       neighbor=q.get("neighbor", ["0"])[0] in ("1", "true")))
                         return
-                    self._send(200, fast_search(kb, query,
-                                                int(q.get("k", ["5"])[0]),
+                    k = self._qint(q, "k", 5)
+                    if k is None:
+                        return
+                    self._send(200, fast_search(kb, query, k,
                                                 con=shared["con"]))
                 elif u.path == "/deep":
                     query = q.get("q", [""])[0].strip()
                     if not query:
                         self._send(400, {"error": "missing ?q="}); return
-                    self._send(200, deep_search(kb, query, int(q.get("k", ["5"])[0]),
+                    k = self._qint(q, "k", 5)
+                    if k is None:
+                        return
+                    self._send(200, deep_search(kb, query, k,
                                                 con=shared["con"]))
                 elif u.path == "/ask":
                     query = q.get("q", [""])[0].strip()
                     if not query:
                         self._send(400, {"error": "missing ?q="}); return
-                    self._send(200, ask(kb, query, int(q.get("k", ["6"])[0]),
+                    k = self._qint(q, "k", 6)
+                    if k is None:
+                        return
+                    self._send(200, ask(kb, query, k,
                                         hybrid=q.get("hybrid", ["0"])[0] in ("1", "true"),
                                         strict=q.get("strict", ["0"])[0] in ("1", "true"),
                                         neighbor=q.get("neighbor", ["0"])[0] in ("1", "true"),
                                         con=shared["con"]))
                 else:
                     self._send(404, {"error": "not found"})
+            except KBError as e:
+                # 可预期错误(缺 emb 库/未配 ask 等)返回 400, 不再 500 internal
+                self._send(400, {"error": str(e)})
             except (Exception, SystemExit) as e:
                 # 对外只给通用错误, 细节写 stderr(review M2: 500 不应泄露内部
                 # 路径/端点信息); SystemExit 一并兜底, 即使库层或依赖抛出也不

@@ -267,6 +267,11 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
     n_docs = len(corpus["docs"])
     con = connect_db()
     degraded = False
+    # F9: 扩展信号——用户需要区分"裁判判 0/无种子"与"SAG2 实际扩展过"。
+    expansion_rounds = 0
+    seed_ids: list[int] = []
+    new_candidates = 0
+    expansion_skipped = ""
     try:
         hits, ladder = ladder_search(con, question, df, n_docs, audit)
         # F5: 索引可能比语料新(build 中途失败/手改 corpus)。悬空 doc_id 会让
@@ -291,6 +296,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
             audit.emit("degraded", reason="judge_unavailable", mode="pure_bm25")
             return {"qid": qid, "final_top5": [h[0] for h in final],
                     "initial_top10": initial_top10, "degraded": True,
+                    "expansion_rounds": 0, "seed_ids": [],
+                    "new_candidates": 0, "expansion_skipped": "judge_unavailable",
                     "pool": {}}
 
         def emit_jev(stage, results):
@@ -306,7 +313,9 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
 
         # 只从裁判标记为“必需证据”(p>0) 的段落抽扩展词(SAG2 frontier 的 PoC 变体)
         frontier_ids = pick_frontier(scored, SEED_K)
+        seed_ids = list(frontier_ids)
         if not frontier_ids:
+            expansion_skipped = "no_evidence_seed"
             audit.emit("expand_skip", hop=0, reason="no_evidence_seed")
         expanded = set()
         context_texts = [pool[i]["text"] for i in frontier_ids]
@@ -314,6 +323,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         for hop in range(1, EXPAND_ROUNDS + 1):
             frontier = [pool[i] for i in frontier_ids if i not in expanded]
             if not frontier:
+                expansion_skipped = "no_frontier"
                 audit.emit("expand_skip", hop=hop, reason="no_frontier")
                 break
             expanded.update(i for i in frontier_ids)
@@ -323,6 +333,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                                "tf": t["tf"], "df": t["df"],
                                "seed_id": t["seed_id"]} for t in terms])
             if not terms:
+                expansion_skipped = "no_terms"
                 audit.emit("expand_skip", hop=hop, reason="no_terms")
                 break
 
@@ -356,6 +367,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                        new_ids=[c["id"] for c in new_list])
             if not new_list:
                 break
+            expansion_rounds += 1
+            new_candidates += len(new_list)
 
             context = "\n".join(context_texts)
             try:
@@ -370,6 +383,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
             for c in scored:
                 pool[c["id"]]["jev"] = c["jev"]
             frontier_ids = pick_frontier(scored, SEED_K)
+            if frontier_ids:
+                seed_ids = list(frontier_ids)
             if not frontier_ids:
                 audit.emit("expand_skip", hop=hop + 1, reason="no_evidence_seed")
                 break
@@ -387,6 +402,9 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                            for c in allc])
         return {"qid": qid, "final_top5": final5,
                 "initial_top10": initial_top10, "degraded": degraded,
+                "expansion_rounds": expansion_rounds,
+                "seed_ids": seed_ids, "new_candidates": new_candidates,
+                "expansion_skipped": expansion_skipped,
                 "pool": {k: {kk: vv for kk, vv in v.items() if kk != "text"}
                          for k, v in pool.items()}}
     except JudgeDown as e:
@@ -395,7 +413,9 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         final = [h[0] for h in hits_fallback[:5]]
         return {"qid": qid, "final_top5": final,
                 "initial_top10": [h[0] for h in hits_fallback[:INITIAL_TOP_K]],
-                "degraded": True, "pool": {}}
+                "degraded": True, "expansion_rounds": 0, "seed_ids": [],
+                "new_candidates": 0, "expansion_skipped": "judge_down",
+                "pool": {}}
     finally:
         con.close()
 
@@ -468,7 +488,7 @@ def main():
             res = run_sag2(question, "adhoc", corpus, df, audit, judge)
         else:
             con = connect_db()
-            hits, ladder = ladder_search(con, question, df, n_docs, audit)
+            hits, _ = ladder_search(con, question, df, n_docs, audit)
             con.close()
             texts = doc_by_id(corpus)
             hits = [(did, sc) for did, sc in hits if did in texts]
@@ -482,6 +502,15 @@ def main():
         audit.close()
         texts = doc_by_id(corpus)
         print(f"mode={cmd} degraded={res['degraded']}")
+        if cmd == "search":
+            print(f"expand: rounds={res.get('expansion_rounds', 0)} "
+                  f"seeds={res.get('seed_ids', [])} "
+                  f"new={res.get('new_candidates', 0)}"
+                  + (f" skipped={res['expansion_skipped']}"
+                     if res.get("expansion_skipped") else ""))
+            if not res.get("expansion_rounds"):
+                print("[warn] SAG2 未发生扩展(裁判判 0/无种子/无新候选), "
+                      "本次结果≈纯 BM25", file=sys.stderr)
         for i, did in enumerate(res["final_top5"], 1):
             print(f"  {i}. [{did}] {texts[did]}")
         if judge:

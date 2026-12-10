@@ -81,6 +81,7 @@ python3 examples/smoke_judge.py    # 裁判冒烟:应打印 raw='0..1' 的数字
 # 4) 跑
 python3 sag2zh.py baseline "星澜科技总部所在省份位于我国哪个区域?"  # 纯 BM25 top5
 python3 sag2zh.py search   "星澜科技总部所在省份位于我国哪个区域?"  # 完整管道 + 审计
+# search 现在打印 expand: rounds/seeds/new; rounds=0 = 本次没有扩展(结果≈纯 BM25)
 python3 eval.py            # 全量 10 题(可断点续跑)
 python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 ```

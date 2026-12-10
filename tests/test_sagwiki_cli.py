@@ -54,6 +54,16 @@ def test_build_idempotent(kb):
     assert len({p for _, p in rows}) == 120
 
 
+def test_build_drops_temp_docs_table(kb):
+    # F7: _docs 只是建索引临时表, 常驻会让 wiki.duckdb 存两份正文
+    con = duckdb.connect(str(kb / "wiki.duckdb"), read_only=True)
+    try:
+        names = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+    finally:
+        con.close()
+    assert "chunks" in names and "_docs" not in names
+
+
 def test_build_incremental(kb):
     src = kb.parent / "src"
     # add: 新文件 → 块数 +1
@@ -211,6 +221,21 @@ def test_l0_chinese_token_and_falls_through(kb):
     assert any(a["level"] in ("L1", "L2", "L3", "L4") for a in ladder)
 
 
+def test_deep_reports_no_expansion(kb):
+    # F9: 裁判全判 0/无种子时, CLI 必须显示 rounds=0, 不能只报 degraded=False
+    r = run_cli("sagwiki.py", ["deep", str(kb), "zorkmid", "--k", "3"])
+    assert r.returncode == 0, r.stderr
+    assert "expand: rounds=0" in r.stdout
+
+
+def test_deep_reports_expansion(kb):
+    # F9: 有种子/扩展时显示真实 rounds
+    r = run_cli("sagwiki.py", ["deep", str(kb), "SEED 记载", "--k", "3"])
+    assert r.returncode == 0, r.stderr
+    assert "expand: rounds=0" not in r.stdout
+    assert "expand: rounds=" in r.stdout
+
+
 def test_deep_audit_tags_unique(kb):
     # review C5: 秒级 tag 同秒碰撞 → 同一 audit.jsonl 以 "w" 打开互相截断;
     # 现 tag 带微秒+随机后缀, 连续两次 deep 必须产生两个独立目录
@@ -325,6 +350,53 @@ def test_serve_token_auth(kb):
             assert isinstance(json.loads(resp.read()), (dict, list))
         # 响应不带通配 CORS 头(review C1)
         assert resp.headers.get("Access-Control-Allow-Origin") != "*"
+
+        # F10: 非法 k → 400, 不是 500
+        req = urllib.request.Request(f"{base}/search?q=zorkmid&k=abc",
+                                     headers={"Authorization": "Bearer secret123"})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            pytest.fail("非法 k 应 400")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        # F10: hybrid 无 emb 库 → 400 (KBError), 不是 500
+        req = urllib.request.Request(f"{base}/search?q=zorkmid&hybrid=1",
+                                     headers={"Authorization": "Bearer secret123"})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            pytest.fail("无 emb 库的 hybrid 应 400")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_cli_lock_error_when_serve_running(kb):
+    # F6: serve 持库时本地 CLI 必须是可操作的 KBError(exit 1), 不能裸 traceback
+    port = free_port()
+    env = {**os.environ, "SAGWIKI_TOKEN": ""}
+    proc = subprocess.Popen(
+        [PY, str(REPO / "sagwiki.py"), "serve", str(kb), "--port", str(port)],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(80):
+            try:
+                urllib.request.urlopen(f"{base}/health", timeout=2)
+                break
+            except Exception:
+                time.sleep(0.25)
+        else:
+            pytest.fail("serve 15s 内未启动")
+
+        r = run_cli("sagwiki.py", ["search", str(kb), "zorkmid", "--k", "3"])
+        assert r.returncode == 1
+        assert "库被其他进程占用" in r.stderr
+        assert "Traceback" not in r.stderr
+        r = run_cli("sagwiki.py", ["info", str(kb)])
+        assert r.returncode == 1
+        assert "库被其他进程占用" in r.stderr
     finally:
         proc.terminate()
         proc.wait(timeout=10)
