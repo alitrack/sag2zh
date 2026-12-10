@@ -14,6 +14,10 @@ Recall@5 0.967 已验证）。一个命令把任意文件夹变成可搜索的�
 **零 embedding**：不生成向量、不起嵌入服务；语义层全部由 BM25（tantivy）+ 词扩展 + JEV 裁判承担。
 库是便携的：`<kb_dir>/wiki.duckdb` + `<kb_dir>/index/wiki/` 一起拷走即可（tantivy 索引 mmap 目录）。
 
+多跳内核（常量/停用词/分词/Judge 机制/扩展词/round-robin/frontier/判分池）在共享模块
+`sag_core.py`（与 sag2zh 同一份，review P2-10）；回退阶梯、JEV prompt、审计 schema、
+降级语义为本侧刻意分叉，留在 `sagwiki.py`（分叉理由见 `sag_core.py` 头注）。
+
 ## 依赖
 - Python venv（uv 建）：`duckdb==1.5.6` + `jieba` + `requests`
 - **duckdb-tantivy 扩展 v0.3.0**（本地构建，未签名，`allow_unsigned_extensions` 加载）
@@ -37,9 +41,13 @@ python3 sagwiki.py info <kb_dir>
 python3 sagwiki.py search <kb_dir> "查询" [--k 5] [--json]
 python3 sagwiki.py deep   <kb_dir> "多跳问题" [--k 5]
 python3 sagwiki.py ask    <kb_dir> "问题" [--k 6]
-python3 sagwiki.py serve  <kb_dir> --port 8770
+python3 sagwiki.py serve  <kb_dir> --port 8770 [--host 127.0.0.1]
 python3 sagwiki.py remote http://host:port search|deep|ask "查询" [--k 5]
 ```
+
+**serve 安全**：默认仅绑 `127.0.0.1`；对局域网暴露用 `--host 0.0.0.0` 并设
+`SAGWIKI_TOKEN`（Bearer 鉴权，`remote` 客户端自动携带同环境变量 token；未设 token
+对外绑定会打告警）。响应不再带通配 CORS 头。
 
 摄入支持 `.md .txt .html .htm`（默认），自动跳过隐藏目录/`__pycache__`/>2MB 文件；
 HTML 去 script/style/nav 与标签、md 去 fence/链接语法/标题井号。
@@ -50,6 +58,7 @@ HTML 去 script/style/nav 与标签、md 去 fence/链接语法/标题井号。
 - `wiki.duckdb` — `chunks(chunk_id, path, "offset", "length", body)` + `terms(term, df)` + `meta`
 - `index/wiki/` — tantivy 持久索引（mmap 目录，中文 jieba-rs 分词）
 - `manifest.json` — 文件 sha1 增量追踪
+- `BUILDING` — build 脏标记（存在 = 上次 build 未完成成功；成功即删，检索/serve 入口会告警）
 - `runs/` — deep 模式审计（JSONL：每跳扩展词/候选/JEV 分）
 
 ## 实测（2026-11-18，Mac M4 / DuckDB 1.5.6 / tantivy v0.3.0）
@@ -69,6 +78,26 @@ HTML 去 script/style/nav 与标签、md 去 fence/链接语法/标题井号。
    → L2 改为全部非停用内容词逐词检索 + sumBM25 主排序 + RRF tie-break。
 5. **jieba 的 "Prefix dict" 提示打到 stdout** 污染 `--json` 输出 → `jieba.setLogLevel(ERROR)`。
 6. **build 幂等**：中途失败（如 LOAD 挂）会留半数据；重跑时必须先删 added/changed 的旧块，
-   否则 3× 重复块（1011 vs 337 的教训）。
+   否则 3× 重复块（1011 vs 337 的教训）。另（review #12）：build 跨 DB/索引目录/manifest
+   三个存储无法跨存储事务——DB 阶段（chunks/terms/meta）整体一个事务（崩溃回滚，DB 与
+   旧索引保持一致），manifest 原子写（tmp+replace）+ 损坏读取容错（按空清单全量重建自愈），
+   `BUILDING` 脏标记让半完成状态可见（检索/serve 入口 stderr 告警，不静默），
+   deep 过滤悬空 doc_id（索引新于 chunks 的崩溃窗口不再 KeyError）。
 7. **扩展 init 符号名取自文件名**：stamp 产物必须叫 `tantivy.duckdb_extension`。
 8. 引文定位用**提取后正文的字符偏移**（非原文件行号）；md/html 有 markup 时偏移对提取文本有效。
+9. **库函数抛 `KBError`，绝不抛 `SystemExit`**：`SystemExit` 继承 `BaseException`，
+   serve handler 的 `except Exception` 捕获不到，会穿透 `serve_forever()` 杀死整个服务
+   （2026-12-10 review C2）。CLI 的 `main()` 统一把 `KBError` 转退出码 1。
+10. **serve 默认只绑 127.0.0.1**（review C1：原 0.0.0.0 + 零认证 + 通配 CORS 对局域网
+    和浏览器网页同时敞开）；对外暴露必须 `--host` 显式 opt-in + `SAGWIKI_TOKEN` 鉴权。
+
+## 测试
+
+```bash
+export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension  # 未设置时触库测试自动 skip
+python -m pytest tests/ -q
+```
+
+sagwiki 触库测试全部走 CLI 子进程隔离——duckdb-tantivy 扩展存在「同进程
+connect+LOAD+close 后对同一文件库二次 connect 挂起」的 bug（踩坑 #3 同源，
+最小复现见 REVIEW 报告第五节），子进程天然规避；测试进程内只做裸 duckdb 只读。

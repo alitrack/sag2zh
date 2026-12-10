@@ -150,8 +150,11 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 ```
 sag2zh-release/
   sag2zh.py               管道(build / baseline / search)+ 回退阶梯 + JEV 裁判 + Audit
+  sag_core.py             共享算法内核(与 sagwiki 共用): 常量/停用词/分词/Judge 机制/
+                          扩展词/round-robin/frontier/判分池; 回退阶梯与 prompt 留各侧
   make_corpus.py          语料生成(10 链手造 + 76 干扰)→ data/corpus.json
   eval.py                 全量评测(断点续跑;--quick 单题冒烟)
+  tests/                  pytest 套件(假裁判/假嵌入端点 + 合成语料;运行方式见下)
   data/
     corpus.json           100 docs + 10 问题(gold/首跳/二跳标注)[生成物]
     df_table.json         语料词 df 表 [build 副产物]
@@ -163,6 +166,18 @@ sag2zh-release/
   LICENSE                 MIT (alitrack)
   .gitignore              __pycache__/ runs/ index/ *.duckdb
 ```
+
+## 测试
+
+```bash
+export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension  # 未设置时触库测试自动 skip
+python -m pytest tests/ -q
+```
+
+覆盖: build 幂等/增量、df 重算、L0 特殊字符容错、round-robin 交错、裁判失败
+隔离、审计 tag 唯一性、emb 陈旧向量清理、serve token 鉴权、eval 降级冒烟/断点
+续跑。触库测试为何走子进程隔离(duckdb-tantivy 扩展同进程二次连接挂起 bug)
+见 `tests/conftest.py` 头注。
 
 ## 致谢与引用
 

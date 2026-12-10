@@ -16,8 +16,11 @@
   python3 sagwiki.py search <kb_dir> "查询" [--k 5] [--json]
   python3 sagwiki.py deep   <kb_dir> "查询" [--k 5]
   python3 sagwiki.py ask    <kb_dir> "问题" [--k 6] [--hybrid] [--strict] [--neighbor]
-  python3 sagwiki.py serve  <kb_dir> --port 8770
+  python3 sagwiki.py serve  <kb_dir> --port 8770 [--host 127.0.0.1]
   python3 sagwiki.py remote http://host:port search "查询"
+
+serve 安全: 默认仅绑 127.0.0.1; 对局域网暴露用 --host 0.0.0.0 并设 SAGWIKI_TOKEN
+  (Bearer 鉴权, remote 客户端自动携带同环境变量 token; 未设 token 对外绑定会告警)。
 
 LLM 端点(OpenAI 兼容, 可空; deep 无端点自动降级为纯 BM25):
   JUDGE_BASE_URL  http://<host>:<port>/v1   (深度搜索的 JEV 裁判)
@@ -30,7 +33,6 @@ import argparse
 import hashlib
 import html as _html
 import json
-import math
 import os
 import re
 import shutil
@@ -38,7 +40,6 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
 
 import duckdb
 import jieba
@@ -68,25 +69,17 @@ INDEX_NAME = "wiki"
 CHUNK_TARGET = 400        # 目标块长(字符)
 CHUNK_MAX = 1000          # 硬切上限
 CHUNK_MIN = 40
-INITIAL_TOP_K = 10
-EXPAND_MAX_TERMS = 5
-EXPAND_MAX_NEW = 10
-EXPAND_ROUNDS = 2
-SEED_K = 2
-CONTEXT_K = 2
-JUDGE_WORKERS = 4
-DF_CAP_RATIO = 0.1
-PREFIX_VARIANT = True
 MAX_FILE_BYTES = 2_000_000
 DEFAULT_EXTS = [".md", ".txt", ".html", ".htm", ".markdown"]
 
-STOP = set("""
-的 了 是 在 和 与 及 或 等 为 被 把 从 到 向 对 着 就 都 而 也 很 太 最 吗 呢 吧 啊 哦 嗯
-哪 哪些 哪个 哪种 什么 哪里 哪儿 怎么 怎样 如何 为什么 为何 啥 由于 关于 作为 通过 按照
-根据 位于 属于 所在 开 由 于 内 中 里 旁 上 下 有 没有 可以 能够 将 这 那 这个 那个
-一个 一种 一座 一家 哪类 哪届 我国 哪条 所以 如果 虽然 但是 然后 因为 目前 现在 最近
-曾经 已经 一直 非常 比较 更加 更多 其他 一些 以及 人 所 届 类 条 种 名 位 张 支 块 边 外
-""" .split())
+# 算法常量/停用词/分词/Judge 机制/扩展词/round-robin/frontier/判分池: sag_core 共享
+# (review P2-10; 回退阶梯/JEV prompt/审计 schema/降级语义为两侧刻意分叉, 留本文件)
+from sag_core import (  # noqa: E402
+    INITIAL_TOP_K, EXPAND_MAX_NEW, EXPAND_ROUNDS, SEED_K,
+    STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
+    build_query_terms, interleave_new, frontier_ids as pick_frontier, score_pool,
+)
+from sag_core import Judge as _CoreJudge  # noqa: E402
 
 JUDGE_SYS = ("你是多跳检索裁判。只输出一个 0 到 1 之间的数字(不要其他文字),"
              "表示候选段落对回答该问题的相关程度:直接回答=1;"
@@ -109,21 +102,30 @@ def _kb_paths(kb_dir: str) -> dict:
     return {"kb": kb, "db": kb / "wiki.duckdb",
             "index_dir": kb / "index" / INDEX_NAME,
             "manifest": kb / "manifest.json",
+            "building": kb / "BUILDING",   # 脏标记(review #12): 存在=上次 build 未完成
             "runs": kb / "runs"}
 
 
+class KBError(Exception):
+    """库层可预期错误(缺配置/缺索引/缺向量库/库不存在)。
+
+    库函数一律 raise KBError, 绝不抛 SystemExit: SystemExit 继承 BaseException,
+    serve handler 的 `except Exception` 捕获不到, 会穿透 serve_forever 直接杀死
+    服务进程(review 2026-12-10 C2: 未设 TANTIVY_EXT_PATH 启动 serve 后第一个
+    请求即崩)。CLI 的 main() 统一转退出码 1, serve 转 500。"""
+
+
 def die(msg: str):
+    """仅限 CLI 入口使用: 打印错误并退出。库函数请改用 raise KBError(msg)。"""
     print(f"ERROR: {msg}", file=sys.stderr)
     raise SystemExit(1)
 
 
-def jieba_tokens(s: str) -> list[str]:
-    out = []
-    for t in jieba.cut(s):
-        t = t.strip().lower()
-        if t and re.search(r"[\w\u4e00-\u9fff]", t):
-            out.append(t)
-    return out
+def _new_run_tag() -> str:
+    """审计 runs 目录唯一名: 秒级时间戳在同秒内会碰撞(复合问题子路径 / serve
+    并发请求对同一 audit.jsonl 以 "w" 打开互相截断, review C5), 加微秒+随机后缀。"""
+    return (datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            + "-" + os.urandom(3).hex())
 
 
 # ---------------------------------------------------------------- 摄入
@@ -190,7 +192,11 @@ def scan_source(src: Path, exts: list[str]) -> dict[str, str]:
             continue
         if f.stat().st_size > MAX_FILE_BYTES:
             continue
-        if any(part.startswith(".") or part == "__pycache__" for part in f.parts):
+        # 只按相对路径段判断隐藏目录: f.parts 是完整绝对路径, 源目录位于任何
+        # "." 开头祖先目录下(如 ~/.knowledge/docs)时原实现会把全库静默跳过,
+        # build "成功"但建出空库(review 2026-12-10 S2)
+        if any(part.startswith(".") or part == "__pycache__"
+               for part in f.relative_to(src).parts):
             continue
         rel = str(f.relative_to(src))
         try:
@@ -205,50 +211,83 @@ def scan_source(src: Path, exts: list[str]) -> dict[str, str]:
 def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
     P = _kb_paths(kb_dir)
     if not EXT_PATH:
-        die("TANTIVY_EXT_PATH 未设置")
+        raise KBError("TANTIVY_EXT_PATH 未设置")
     P["kb"].mkdir(parents=True, exist_ok=True)
     src = Path(src_dir).expanduser().resolve()
     if not src.is_dir():
-        die(f"源目录不存在: {src}")
+        raise KBError(f"源目录不存在: {src}")
     exts = exts or DEFAULT_EXTS
+    # 脏标记(review #12): build 跨 DB/tantivy 索引目录/manifest 三个存储, 无法跨存储
+    # 事务。先写标记, 全部成功才删除; 中途崩溃标记残留 → 检索/serve 入口告警
+    # (ensure_index_loaded), 半状态不再静默。重跑 build 自动覆盖+清除。
+    P["building"].write_text(json.dumps(
+        {"started_at": datetime.now().isoformat(timespec="seconds"),
+         "pid": os.getpid(), "src": str(src)}, ensure_ascii=False))
     t0 = time.time()
 
     files = scan_source(src, exts)
+    if not files:
+        print(f"[warn] 源目录未发现可摄入文件(ext={','.join(exts)}): {src}",
+              file=sys.stderr)
     new_hashes = {rel: hashlib.sha1(t.encode("utf-8")).hexdigest() for rel, t in files.items()}
-    manifest = json.loads(P["manifest"].read_text()) if P["manifest"].exists() else {"files": {}}
+    # 容错(review #12): manifest 是崩溃留下的半截 JSON → 按空清单处理,
+    # 全量重建自愈(幂等删插保证不重复块); 写入侧原子(tmp+os.replace)
+    manifest: dict = {"files": {}}
+    if P["manifest"].exists():
+        try:
+            loaded = json.loads(P["manifest"].read_text())
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"[warn] manifest.json 损坏, 按空清单处理(全量重建): {e}",
+                  file=sys.stderr)
     old = manifest.get("files", {})
     added = sorted(set(new_hashes) - set(old))
     changed = sorted(k for k in set(new_hashes) & set(old) if old[k] != new_hashes[k])
     removed = sorted(set(old) - set(new_hashes))
 
     con = duckdb.connect(str(P["db"]), config={"allow_unsigned_extensions": "true"})
-    con.execute("CREATE TABLE IF NOT EXISTS chunks(chunk_id INTEGER, path VARCHAR, "
-                "\"offset\" INTEGER, \"length\" INTEGER, body VARCHAR)")
-    con.execute("CREATE TABLE IF NOT EXISTS terms(term VARCHAR PRIMARY KEY, df INTEGER)")
-    con.execute("CREATE TABLE IF NOT EXISTS meta(key VARCHAR PRIMARY KEY, value VARCHAR)")
-    # 幂等: 本次要重建的(added/changed)与已删除(removed)的文件, 先清掉旧块
-    # (避免上次 build 中途失败留下的部分数据 → 重复块)
-    for g in removed + added + changed:
-        con.execute("DELETE FROM chunks WHERE path = ?", [g])
-    next_id = con.execute("SELECT coalesce(max(chunk_id),0)+1 FROM chunks").fetchone()[0]
-    for rel in added + changed:
-        for chunk, off in _chunks_with_offsets(files[rel]):
-            con.execute("INSERT INTO chunks VALUES (?,?,?,?,?)",
-                        [next_id, rel, off, len(chunk), chunk])
-            next_id += 1
+    # 事务边界(review #12): DB 阶段(chunks/terms/meta)整体一个事务——中途崩溃
+    # 全部回滚, DB 保持旧状态, 与旧 tantivy 索引一致(旧索引引用旧块, 仍有效)。
+    # 索引重建/manifest 写入在 COMMIT 之后(文件系统副作用, 无法随 DB 回滚),
+    # 由 BUILDING 脏标记覆盖: 标记残留 → 检索入口告警, 半状态不静默。
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS chunks(chunk_id INTEGER, path VARCHAR, "
+                    "\"offset\" INTEGER, \"length\" INTEGER, body VARCHAR)")
+        con.execute("CREATE TABLE IF NOT EXISTS terms(term VARCHAR PRIMARY KEY, df INTEGER)")
+        con.execute("CREATE TABLE IF NOT EXISTS meta(key VARCHAR PRIMARY KEY, value VARCHAR)")
+        # 幂等: 本次要重建的(added/changed)与已删除(removed)的文件, 先清掉旧块
+        # (避免上次 build 中途失败留下的部分数据 → 重复块)
+        for g in removed + added + changed:
+            con.execute("DELETE FROM chunks WHERE path = ?", [g])
+        next_id = con.execute("SELECT coalesce(max(chunk_id),0)+1 FROM chunks").fetchone()[0]
+        for rel in added + changed:
+            for chunk, off in _chunks_with_offsets(files[rel]):
+                con.execute("INSERT INTO chunks VALUES (?,?,?,?,?)",
+                            [next_id, rel, off, len(chunk), chunk])
+                next_id += 1
 
-    # terms(df 表, chunk 粒度, jieba 分词)
-    con.execute("DELETE FROM terms")
-    n_chunks = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
-    df: dict[str, int] = {}
-    for (body,) in con.execute("SELECT body FROM chunks").fetchall():
-        for t in set(jieba_tokens(body)):
-            df[t] = df.get(t, 0) + 1
-    con.executemany("INSERT INTO terms VALUES (?,?)", list(df.items()))
-    con.execute("INSERT OR REPLACE INTO meta VALUES ('n_chunks', ?)", [str(n_chunks)])
-    con.execute("INSERT OR REPLACE INTO meta VALUES ('n_files', ?)", [str(len(new_hashes))])
-    con.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
-                [datetime.now().isoformat(timespec="seconds")])
+        # terms(df 表, chunk 粒度, jieba 分词)
+        con.execute("DELETE FROM terms")
+        n_chunks = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        df: dict[str, int] = {}
+        for (body,) in con.execute("SELECT body FROM chunks").fetchall():
+            for t in set(jieba_tokens(body)):
+                df[t] = df.get(t, 0) + 1
+        if df:  # 全部段落 < CHUNK_MIN 时 df 为空, executemany 空列表会崩
+            con.executemany("INSERT INTO terms VALUES (?,?)", list(df.items()))
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('n_chunks', ?)", [str(n_chunks)])
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('n_files', ?)", [str(len(new_hashes))])
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
+                    [datetime.now().isoformat(timespec="seconds")])
+        con.execute("COMMIT")
+    except BaseException:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:  # noqa: BLE001
+            pass
+        raise
 
     # tantivy 持久索引(CREATE OR REPLACE 语义; 全量重建, 200ms/百万字符量级)
     con.execute(f"LOAD '{EXT_PATH}'")
@@ -266,7 +305,11 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
                 "stats": {"added": len(added), "changed": len(changed),
                           "removed": len(removed), "n_chunks": n_chunks,
                           "build_ms": round((time.time() - t0) * 1000, 1)}}
-    P["manifest"].write_text(json.dumps(manifest, ensure_ascii=False, indent=1))
+    # 原子写(review #12): tmp + os.replace, 崩溃不留半截 JSON; 成功后清脏标记
+    tmp = P["manifest"].with_name("manifest.json.tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=1))
+    os.replace(tmp, P["manifest"])
+    P["building"].unlink(missing_ok=True)
     return {"added": len(added), "changed": len(changed), "removed": len(removed),
             "n_chunks": n_chunks, "n_files": len(new_hashes), "n_terms": n_terms,
             "index": r, "build_ms": round(build_ms, 1),
@@ -306,7 +349,13 @@ def _chunks_with_offsets(text: str) -> list[tuple[str, int]]:
 def ensure_index_loaded(kb_dir: str):
     P = _kb_paths(kb_dir)
     if not EXT_PATH:
-        die("TANTIVY_EXT_PATH 未设置")
+        raise KBError("TANTIVY_EXT_PATH 未设置")
+    # 脏标记告警(review #12): 所有检索路径(search/deep/ask/hybrid/serve)都经本
+    # 函数开连接——BUILDING 存在 = 上次 build 未完成, chunks/索引可能不一致,
+    # 重跑 build 可修复。stderr 告警不污染 --json stdout; 半状态不再静默。
+    if P["building"].exists():
+        print(f"[warn] BUILDING 标记存在: 上次 build 未完成, 数据与索引可能不一致; "
+              f"重跑 build 可修复 ({P['building']})", file=sys.stderr)
     # 注: 不能 read_only —— tantivy_load_index 会写 mmap 锁文件, RO 下会挂起
     con = duckdb.connect(str(P["db"]),
                          config={"allow_unsigned_extensions": "true"})
@@ -316,7 +365,7 @@ def ensure_index_loaded(kb_dir: str):
                     [str(P["index_dir"])])
     except Exception as e:
         if "conflict" not in str(e).lower() and "already registered" not in str(e).lower():
-            die(f"tantivy_load_index 失败(先 build?): {e}")
+            raise KBError(f"tantivy_load_index 失败(先 build?): {e}") from e
     return con
 
 
@@ -425,72 +474,27 @@ def fast_search(kb_dir: str, query: str, k: int = 5, con=None) -> dict:
 
 
 # ---------------------------------------------------------------- 裁判 + 多跳
-class Judge:
+def _build_user(question: str, passage: str, context: str) -> str:
+    """本侧 JEV user 模板(与 sag2zh 模板语义分叉, 刻意不统一 — sag_core 头注 #2)。"""
+    user = (f"问题:{question}\n\n"
+            "本题可能需要把多个段落依次串联(例如“A在X市”+“X市在Y省”)。"
+            "候选段落只要提供了问题本身尚未包含的新实体或新关系,"
+            "就是对推理链必需的。\n\n"
+            f"候选段落:{passage}")
+    if context:
+        user += f"\n\n已选上下文:{context}"
+    user += ("\n\n请输出相关度分数(0-1):直接回答=1,部分相关/含扩展线索=0.5~0.9,无关=0。")
+    return user
+
+
+class Judge(_CoreJudge):
+    """薄壳: 绑定本侧端点 + prompt; 机制(重试/解析/clamp/计数锁/JudgeDown)
+    在 sag_core.Judge(review P2-10)。行为差异仅一处: 网络挂(2 次重试后)现抛
+    JudgeDown 而非裸异常——调用侧 except Exception 同样捕获, 隔离/降级语义不变,
+    仅审计 err 字符串前缀变化。"""
+
     def __init__(self, url: str, model: str):
-        self.url, self.model = url, model
-        self.calls = self.errors = 0
-        self.latencies = []
-
-    def score(self, question: str, passage: str, context: str = ""):
-        user = (f"问题:{question}\n\n"
-                "本题可能需要把多个段落依次串联(例如“A在X市”+“X市在Y省”)。"
-                "候选段落只要提供了问题本身尚未包含的新实体或新关系,"
-                "就是对推理链必需的。\n\n"
-                f"候选段落:{passage}")
-        if context:
-            user += f"\n\n已选上下文:{context}"
-        user += ("\n\n请输出相关度分数(0-1):直接回答=1,部分相关/含扩展线索=0.5~0.9,无关=0。")
-        last_err = ""
-        raw = ""
-        for attempt in (1, 2):
-            t0 = time.time()
-            try:
-                r = requests.post(self.url,
-                                  json={"model": self.model,
-                                        "messages": [{"role": "system", "content": JUDGE_SYS},
-                                                     {"role": "user", "content": user}],
-                                        "temperature": 0, "max_tokens": 8},
-                                  headers=_llm_headers(),
-                                  timeout=30, proxies={"http": None, "https": None})
-                r.raise_for_status()
-                raw = r.json()["choices"][0]["message"]["content"]
-                self.calls += 1
-                self.latencies.append(time.time() - t0)
-                m = re.search(r"0*(\d+(?:\.\d+)?|\.\d+)", raw.strip())
-                if m:
-                    return min(max(float(m.group(1)), 0.0), 1.0), raw, None
-                last_err = f"unparseable:{raw!r}"
-            except Exception as e:
-                self.errors += 1
-                last_err = f"{type(e).__name__}:{e}"
-                if attempt == 2:
-                    raise
-            if attempt == 2:
-                self.errors += 1
-                return 0.5, raw, last_err
-        return 0.5, raw, last_err
-
-
-def expansion_terms(query_tokens, seeds, df, n_docs):
-    max_jev = max([0.0, *(s["jev"] for s in seeds)])
-    qset = set(query_tokens)
-    ranked = {}
-    for s in seeds:
-        weight = 0.5 + 0.5 * (s["jev"] / max_jev if max_jev > 0 else 0.0)
-        tf_map = {}
-        for t in jieba_tokens(s["text"]):
-            tf_map[t] = tf_map.get(t, 0) + 1
-        for term, tf in tf_map.items():
-            if term in qset or term in STOP or len(term) == 1:
-                continue
-            d = df.get(term, 0)
-            if d == 0 or d == n_docs or d > n_docs * DF_CAP_RATIO:
-                continue
-            idf = math.log(1 + (n_docs - d + 0.5) / (d + 0.5))
-            score = (1 + math.log(tf)) * idf * weight
-            if term not in ranked or score > ranked[term]["score"]:
-                ranked[term] = {"term": term, "score": score, "tf": tf, "df": d}
-    return sorted(ranked.values(), key=lambda x: -x["score"])[:EXPAND_MAX_TERMS]
+        super().__init__(url, model, JUDGE_SYS, _build_user, api_key=LLM_API_KEY)
 
 
 def split_subquestions(question: str) -> list[str]:
@@ -501,38 +505,49 @@ def split_subquestions(question: str) -> list[str]:
     return [question]
 
 
-def deep_search(kb_dir: str, question: str, k: int = 5) -> dict:
+def deep_search(kb_dir: str, question: str, k: int = 5, con=None) -> dict:
     """SAG2 多跳: 阶梯 BM25 → JEV 判分 → 扩展词多跳 → 终排。
     复合问题自动拆子问题, 各自独立多跳(frontier 互不污染), 子问题内 RRF 合排。
-    无 LLM 端点降级纯 BM25。"""
+    无 LLM 端点降级纯 BM25。con 传入时复用(serve 共享连接), 否则自开自关。"""
     subs = split_subquestions(question)
     if len(subs) == 1:
-        return _deep_single(kb_dir, question, k, con=None)
+        return _deep_single(kb_dir, question, k, con=con)
     P = _kb_paths(kb_dir)
-    audit = P["runs"] / datetime.now().strftime("%Y%m%d-%H%M%S")
+    audit = P["runs"] / _new_run_tag()
     audit.mkdir(parents=True, exist_ok=True)
     af = open(audit / "audit.jsonl", "w", encoding="utf-8")
     af.write(json.dumps({"ts": datetime.now().isoformat(timespec="milliseconds"),
                          "stage": "split", "subs": subs}, ensure_ascii=False) + "\n")
     af.flush()
+    # 子问题复用同一连接: 逐子问题开关连接会触发"同进程第二次 duckdb.connect
+    # 100% CPU 自旋"(tantivy 扩展 LOAD+close 后, 下一次对同一文件库的 connect
+    # 永久挂起; 既有 bug, HEAD b4c5ec4 同样复现, 最小复现见 REVIEW-2026-12-10.md)。
+    # serve 路径本就传共享连接, 不受影响。
+    own = con is None
+    if own:
+        con = ensure_index_loaded(kb_dir)
     sub_results = []
     rrf: dict[int, float] = {}
     meta = {}
-    for si, s in enumerate(subs):
-        r = _deep_single(kb_dir, s, k, con=None)
-        sub_results.append(r)
-        for i, hit in enumerate(r["results"], 1):
-            rrf[hit["doc_id"]] = rrf.get(hit["doc_id"], 0.0) + 1.0 / (60 + i)
-            meta[hit["doc_id"]] = (hit, si, i)
-    merged = [meta[d][0] for d in sorted(rrf, key=lambda x: -rrf[x])][:k]
-    for m in merged:
-        m["sub_q"], m["sub_rank"] = subs[meta[m["doc_id"]][1]], meta[m["doc_id"]][2]
-    judge = next((r["judge"] for r in sub_results if r["judge"]), None)
-    res = {"query": question, "mode": "deep(sag2,subq)" if not judge or judge["errors"] == 0
-           else "deep(sag2,subq,partial)", "degraded": any(r["degraded"] for r in sub_results),
-           "sub_questions": subs, "results": merged, "judge": judge,
-           "audit": str(audit / "audit.jsonl")}
-    af.close()
+    try:
+        for si, s in enumerate(subs):
+            r = _deep_single(kb_dir, s, k, con=con)
+            sub_results.append(r)
+            for i, hit in enumerate(r["results"], 1):
+                rrf[hit["doc_id"]] = rrf.get(hit["doc_id"], 0.0) + 1.0 / (60 + i)
+                meta[hit["doc_id"]] = (hit, si, i)
+        merged = [meta[d][0] for d in sorted(rrf, key=lambda x: -rrf[x])][:k]
+        for m in merged:
+            m["sub_q"], m["sub_rank"] = subs[meta[m["doc_id"]][1]], meta[m["doc_id"]][2]
+        judge = next((r["judge"] for r in sub_results if r["judge"]), None)
+        res = {"query": question, "mode": "deep(sag2,subq)" if not judge or judge["errors"] == 0
+               else "deep(sag2,subq,partial)", "degraded": any(r["degraded"] for r in sub_results),
+               "sub_questions": subs, "results": merged, "judge": judge,
+               "audit": str(audit / "audit.jsonl")}
+    finally:
+        if own:
+            con.close()
+        af.close()
     return res
 
 
@@ -549,8 +564,7 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
     texts = {r[0]: r[1] for r in con.execute("SELECT chunk_id, body FROM chunks").fetchall()}
     judge = Judge(JUDGE_URL, JUDGE_MODEL) if (JUDGE_URL and JUDGE_MODEL) else None
     degraded = judge is None
-    run_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
-    audit = P["runs"] / run_tag
+    audit = P["runs"] / _new_run_tag()
     audit.mkdir(parents=True, exist_ok=True)
     af = open(audit / "audit.jsonl", "w", encoding="utf-8")
 
@@ -561,6 +575,10 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
 
     try:
         hits, ladder = ladder_search(con, question, df, n_docs)
+        # 悬空 doc_id 过滤(review #12): 索引重建/manifest 写入在 DB 事务之外,
+        # 崩溃窗口可留索引新于 chunks; 不过滤 → 下方 texts/docmeta 取值 KeyError。
+        # 脏标记已在 ensure_index_loaded 告警, 此处保证 deep 不崩、只降级。
+        hits = [(did, sc) for did, sc in hits if did in texts]
         emit("initial", n_hits=len(hits), ladder=[a["level"] for a in ladder])
         pool: dict[int, dict] = {}
         for did, sc in hits[:INITIAL_TOP_K]:
@@ -577,28 +595,20 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
             top = final_rank()[:k]
             emit("degraded", reason="judge_unavailable", mode="pure_bm25")
         else:
-            def score_pool(cands, context, stage):
-                def one(c):
-                    try:
-                        p, raw, err = judge.score(question, texts[c["id"]], context)
-                    except Exception as e:
-                        raise RuntimeError(f"judge_down:{e}")
-                    return c["id"], p, raw
-                out = {}
-                with ThreadPoolExecutor(max_workers=JUDGE_WORKERS) as ex:
-                    for did, p, raw in ex.map(one, cands):
-                        out[did] = p
-                emit("jev", n=len(out), round=stage,
-                     scores={str(did): p for did, p in out.items()})
-                return out
+            def emit_jev(stage, results):
+                errs = [r["err"] for r in results if r["err"]]
+                emit("jev", n=len(results), round=stage,
+                     scores={str(r["id"]): r["jev"] for r in results},
+                     **({"n_err": len(errs), "err_sample": errs[:2]} if errs else {}))
 
+            # 判分/扩展/交错/frontier 原语在 sag_core(review P2-10);
+            # 本侧只保留审计 schema(精简版 jev 记录)与降级语义(partial 继续终排)
             try:
-                scored = score_pool(list(pool.values()), "", "hop0")
-                for did, p in scored.items():
-                    pool[did]["jev"] = p
-                frontier_ids = [did for did, p in
-                                sorted(scored.items(), key=lambda x: (-x[1], x[0]))
-                                if p > 0][:SEED_K]
+                scored = score_pool(judge, question, list(pool.values()), texts,
+                                    "", "hop0", emit_jev)
+                for r in scored:
+                    pool[r["id"]]["jev"] = r["jev"]
+                frontier_ids = pick_frontier(scored, SEED_K)
                 context_texts = [texts[i] for i in frontier_ids]
                 expanded = set()
                 for hop in range(1, EXPAND_ROUNDS + 1):
@@ -612,42 +622,35 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
                          terms=[t["term"] for t in terms])
                     if not terms:
                         break
-                    query_terms = []
-                    for t in terms:
-                        term = t["term"]
-                        query_terms.append(term)
-                        if len(term) >= 3 and term[-1] in "市区省县州" and term[:-1] not in STOP:
-                            query_terms.append(term[:-1])
-                        elif (PREFIX_VARIANT and len(term) == 3
-                              and all("\u4e00" <= c <= "\u9fff" for c in term)
-                              and term[:2] not in STOP):
-                            query_terms.append(term[:2])
-                    new = {}
-                    for s in query_terms:
-                        ht = con.execute(
-                            f"SELECT doc_id, score FROM "
-                            f"tantivy_search_index('{INDEX_NAME}', ?, top_k:=10)", [s]).fetchall()
-                        for did, sc in ht:
-                            if did not in seen and did not in new:
-                                new[did] = {"id": did, "bm25": sc, "jev": None,
-                                            "hop": hop, "exp_term": s}
-                    new_list = list(new.values())[:EXPAND_MAX_NEW]
+                    query_terms = build_query_terms(terms)
+                    # 逐词检索 + attributed 过滤(首词优先) + 真 round-robin 交错(sag_core)
+                    per_term_hits: list[tuple[str, list[tuple[int, float]]]] = []
+                    attributed: set[int] = set()
+                    for s, _variant in query_terms:
+                        ht = search_term(con, INDEX_NAME, s)
+                        new_here = [(did, sc) for did, sc in ht
+                                    if did in texts and did not in seen
+                                    and did not in attributed]
+                        attributed.update(did for did, _ in new_here)
+                        per_term_hits.append((s, new_here))
+                    new_list: list[dict] = [
+                        {"id": did, "bm25": sc, "jev": None, "hop": hop, "exp_term": s}
+                        for (s, did, sc) in interleave_new(per_term_hits, EXPAND_MAX_NEW)]
                     for c in new_list:
                         pool[c["id"]] = c
                         seen.add(c["id"])
                     if not new_list:
                         break
                     context = "\n".join(context_texts)
-                    scored = score_pool(new_list, context, f"hop{hop}")
-                    for did, p in scored.items():
-                        pool[did]["jev"] = p
-                    frontier_ids = [did for did, p in
-                                    sorted(scored.items(), key=lambda x: (-x[1], x[0]))
-                                    if p > 0][:SEED_K]
+                    scored = score_pool(judge, question, new_list, texts,
+                                        context, f"hop{hop}", emit_jev)
+                    for r in scored:
+                        pool[r["id"]]["jev"] = r["jev"]
+                    frontier_ids = pick_frontier(scored, SEED_K)
                     if not frontier_ids:
                         break
                     context_texts = [texts[i] for i in frontier_ids]
-            except RuntimeError as e:
+            except (RuntimeError, JudgeDown) as e:
                 emit("degraded", reason=str(e)[:200], mode="partial_bm25")
                 degraded = True
         top = final_rank()[:k]
@@ -675,7 +678,7 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
 def _embed(texts, url=None, model=None) -> list[list[float]]:
     url = (url or EMB_URL).rstrip("/")
     if not url:
-        die("EMB_BASE_URL 未设置(完整 embeddings 端点, 如 http://127.0.0.1:8767/v1/embeddings)")
+        raise KBError("EMB_BASE_URL 未设置(完整 embeddings 端点, 如 http://127.0.0.1:8767/v1/embeddings)")
     r = requests.post(url, json={"model": model or EMB_MODEL,
                                  "input": texts},
                       timeout=300, proxies={"http": None, "https": None})
@@ -696,6 +699,13 @@ def build_emb(kb_dir: str, url: str | None = None, batch: int = 64) -> dict:
     dst = duckdb.connect(str(emb_db))
     dst.execute("CREATE TABLE IF NOT EXISTS emb(chunk_id INTEGER PRIMARY KEY, vector FLOAT[1024])")
     done = {r[0] for r in dst.execute("SELECT chunk_id FROM emb").fetchall()}
+    # 清理陈旧向量(review #8): 增量 build 删块后, 死 chunk_id 残留在 emb 表会占据
+    # hybrid top-k 名额, 召回静默下降且无日志。
+    valid_ids = {cid for cid, _ in rows}
+    stale = sorted(done - valid_ids)
+    for i in range(0, len(stale), 500):
+        b = stale[i:i+500]
+        dst.execute(f"DELETE FROM emb WHERE chunk_id IN ({','.join('?' * len(b))})", b)
     pending = [(cid, body) for cid, body in rows if cid not in done]
     t0 = time.time()
     n_new = 0
@@ -707,12 +717,13 @@ def build_emb(kb_dir: str, url: str | None = None, batch: int = 64) -> dict:
         if (i // batch) % 8 == 0:
             el = time.time() - t0
             rate = n_new / el if el else 0
-            print(f"  emb {i+n_new}/{len(pending)} rate={rate:.1f}/s "
-                  f"eta={(len(pending)-i-n_new)/rate/60 if rate else 0:.0f}min",
+            print(f"  emb {n_new}/{len(pending)} rate={rate:.1f}/s "
+                  f"eta={(len(pending)-n_new)/rate/60 if rate else 0:.0f}min",
                   file=sys.stderr, flush=True)
     dst.execute("CHECKPOINT")
     dst.close()
-    return {"embedded_new": n_new, "total": len(rows), "db": str(emb_db)}
+    return {"embedded_new": n_new, "stale_removed": len(stale),
+            "total": len(rows), "db": str(emb_db)}
 
 
 def _adjacent_chunks(con, did: int) -> list[int]:
@@ -736,58 +747,62 @@ def _adjacent_chunks(con, did: int) -> list[int]:
 def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None,
                   neighbor: bool = False, max_neighbor: int = 4) -> dict:
     """BM25 top-2k ∪ 向量 top-k → RRF → top-k。neighbor=每命中块 ±1 同文档邻块补召回。
-    benchmark 验证: 默认 4.47, +neighbor 4.57, +neighbor+strict prompt 4.73(打平 oracle)。"""
+    benchmark 验证: 默认 4.47, +neighbor 4.57, +neighbor+strict prompt 4.73(打平 oracle)。
+    wiki 连接全程复用(CLI con=None 时只开一次/关一次): 原实现 fast_search 关连接后
+    con2 再连同文件库, 触发同进程第二次 connect 自旋(与 deep_search 修复同一既有 bug)。"""
     P = _kb_paths(kb_dir)
     emb_db = P["kb"] / "emb.duckdb"
     if not emb_db.exists():
-        die(f"无向量库(先: python3 sagwiki.py emb {kb_dir}): {emb_db}")
-    recs = fast_search(kb_dir, query, k * 2, con=con)
-    bm25_ranks = {r["doc_id"]: i + 1 for i, r in enumerate(recs["results"][:k * 2])}
-    qv = _embed([query])[0]
-    dim = len(qv)
-    qlit = "[" + ",".join(repr(float(x)) for x in qv) + "]"
-    econ = duckdb.connect(str(emb_db), read_only=True)
-    vec_rows = econ.execute(
-        f"SELECT chunk_id, array_distance(vector, {qlit}::FLOAT[{dim}]) d "
-        f"FROM emb ORDER BY d LIMIT {k}").fetchall()
-    econ.close()
-    rrf: dict[int, float] = {}
-    for did, rk in bm25_ranks.items():
-        rrf[did] = rrf.get(did, 0.0) + 1.0 / (60 + rk)
-    for rk, (cid, _d) in enumerate(vec_rows, 1):
-        rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (60 + rk)
-    top_ids = [d for d, _ in sorted(rrf.items(), key=lambda x: (-x[1], x[0]))[:k]]
+        raise KBError(f"无向量库(先: python3 sagwiki.py emb {kb_dir}): {emb_db}")
     own = con is None
-    con2 = con or duckdb.connect(str(P["db"]),
-                                 config={"allow_unsigned_extensions": "true"})
-    if neighbor:
-        nb: list[int] = []
-        for b in top_ids:
-            for n in _adjacent_chunks(con2, b):
-                if n not in top_ids and n not in nb:
-                    nb.append(n)
-            if len(nb) >= max_neighbor:
-                break
-        top_ids = top_ids + nb[:max_neighbor]
-    results = []
-    for did in top_ids:
-        row = con2.execute("SELECT chunk_id, path, \"offset\", \"length\", body "
-                           "FROM chunks WHERE chunk_id=?", [did]).fetchone()
-        if row:
-            results.append({"doc_id": row[0], "score": None, "path": row[1],
-                            "offset": row[2], "length": row[3], "text": row[4]})
     if own:
-        con2.close()
-    mode = "hybrid(bm25+vec-rrf)" + ("+neighbor" if neighbor else "")
-    return {"query": query, "mode": mode, "n_hits": len(bm25_ranks),
-            "results": results}
+        con = ensure_index_loaded(kb_dir)
+    try:
+        recs = fast_search(kb_dir, query, k * 2, con=con)
+        bm25_ranks = {r["doc_id"]: i + 1 for i, r in enumerate(recs["results"][:k * 2])}
+        qv = _embed([query])[0]
+        dim = len(qv)
+        qlit = "[" + ",".join(repr(float(x)) for x in qv) + "]"
+        econ = duckdb.connect(str(emb_db), read_only=True)
+        vec_rows = econ.execute(
+            f"SELECT chunk_id, array_distance(vector, {qlit}::FLOAT[{dim}]) d "
+            f"FROM emb ORDER BY d LIMIT {k}").fetchall()
+        econ.close()
+        rrf: dict[int, float] = {}
+        for did, rk in bm25_ranks.items():
+            rrf[did] = rrf.get(did, 0.0) + 1.0 / (60 + rk)
+        for rk, (cid, _d) in enumerate(vec_rows, 1):
+            rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (60 + rk)
+        top_ids = [d for d, _ in sorted(rrf.items(), key=lambda x: (-x[1], x[0]))[:k]]
+        if neighbor:
+            nb: list[int] = []
+            for b in top_ids:
+                for n in _adjacent_chunks(con, b):
+                    if n not in top_ids and n not in nb:
+                        nb.append(n)
+                if len(nb) >= max_neighbor:
+                    break
+            top_ids = top_ids + nb[:max_neighbor]
+        results = []
+        for did in top_ids:
+            row = con.execute("SELECT chunk_id, path, \"offset\", \"length\", body "
+                              "FROM chunks WHERE chunk_id=?", [did]).fetchone()
+            if row:
+                results.append({"doc_id": row[0], "score": None, "path": row[1],
+                                "offset": row[2], "length": row[3], "text": row[4]})
+        mode = "hybrid(bm25+vec-rrf)" + ("+neighbor" if neighbor else "")
+        return {"query": query, "mode": mode, "n_hits": len(bm25_ranks),
+                "results": results}
+    finally:
+        if own:
+            con.close()
 
 
 # ---------------------------------------------------------------- Q&A
 def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
         strict: bool = False, neighbor: bool = False, con=None) -> dict:
     if not (ASK_URL and ASK_MODEL):
-        die("ASK_BASE_URL/ASK_MODEL(或 JUDGE_*) 未设置, 无法作答")
+        raise KBError("ASK_BASE_URL/ASK_MODEL(或 JUDGE_*) 未设置, 无法作答")
     recs = (hybrid_search(kb_dir, question, k, con=con, neighbor=neighbor)
             if hybrid else fast_search(kb_dir, question, k, con=con))
     if not recs["results"]:
@@ -831,13 +846,22 @@ def print_hits(res: dict, as_json: bool = False):
 def cmd_info(kb_dir: str):
     P = _kb_paths(kb_dir)
     if not P["db"].exists():
-        die(f"库不存在(先 build): {P['db']}")
+        raise KBError(f"库不存在(先 build): {P['db']}")
     con = duckdb.connect(str(P["db"]), read_only=True)
     meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
+    con.close()
+    # manifest 损坏容错(review #12 同族): info 是诊断命令, 半截 JSON 不应崩;
+    # 修复路径在 build 侧(读取容错+全量重建自愈)
+    manifest_stats = None
+    if P["manifest"].exists():
+        try:
+            manifest_stats = json.loads(P["manifest"].read_text()).get("stats")
+        except (json.JSONDecodeError, OSError):
+            pass
     out = {"kb": str(P["kb"]), "meta": meta,
            "index_dir_exists": P["index_dir"].is_dir(),
-           "manifest": json.loads(P["manifest"].read_text())["stats"] if P["manifest"].exists() else None}
-    con.close()
+           "building": P["building"].exists(),   # 脏标记(review #12): True=上次 build 未完成
+           "manifest": manifest_stats}
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
 
@@ -857,13 +881,17 @@ def _serve_n_docs(kb_dir: str):
     return _serve_con(kb_dir).execute("SELECT count(*) FROM chunks").fetchone()[0]
 
 
-def serve(kb_dir: str, port: int):
+def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from urllib.parse import urlparse, parse_qs
     kb = kb_dir
     # 单连接 + 单线程: DuckDB 连接非线程安全, tantivy 进程级 registry 也禁并发 load;
     # 本地 KB 工具请求量小, 串行足够
     shared = {"con": None, "meta": {}}
+    # 可选 Bearer token(review C1: 原实现零认证 + 0.0.0.0 + 通配 CORS, 知识库对
+    # 局域网与浏览器里任意网页同时敞开)。现默认回环绑定; --host 对外暴露时
+    # 强烈建议设 SAGWIKI_TOKEN, remote 客户端会自动带同环境变量 token。
+    token = os.environ.get("SAGWIKI_TOKEN", "").strip()
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -873,19 +901,16 @@ def serve(kb_dir: str, port: int):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self):
+            if token and self.headers.get("Authorization", "") != f"Bearer {token}":
+                self._send(401, {"error": "unauthorized"}); return
             u = urlparse(self.path)
             q = parse_qs(u.query)
             try:
-                if shared["con"] is None:
-                    shared["con"] = ensure_index_loaded(kb)
-                    shared["meta"] = dict(
-                        shared["con"].execute("SELECT key, value FROM meta").fetchall())
                 if u.path == "/health":
                     P = _kb_paths(kb)
                     self._send(200, {"ok": True, **shared["meta"],
@@ -907,7 +932,8 @@ def serve(kb_dir: str, port: int):
                     query = q.get("q", [""])[0].strip()
                     if not query:
                         self._send(400, {"error": "missing ?q="}); return
-                    self._send(200, deep_search(kb, query, int(q.get("k", ["5"])[0])))
+                    self._send(200, deep_search(kb, query, int(q.get("k", ["5"])[0]),
+                                                con=shared["con"]))
                 elif u.path == "/ask":
                     query = q.get("q", [""])[0].strip()
                     if not query:
@@ -919,17 +945,38 @@ def serve(kb_dir: str, port: int):
                                         con=shared["con"]))
                 else:
                     self._send(404, {"error": "not found"})
-            except Exception as e:
-                self._send(500, {"error": f"{type(e).__name__}: {e}"})
+            except (Exception, SystemExit) as e:
+                # 对外只给通用错误, 细节写 stderr(review M2: 500 不应泄露内部
+                # 路径/端点信息); SystemExit 一并兜底, 即使库层或依赖抛出也不
+                # 穿透 serve_forever(review C2)
+                print(f"[serve] 500 {self.path}: {type(e).__name__}: {e}",
+                      file=sys.stderr)
+                self._send(500, {"error": "internal error"})
 
-    print(f"sagwiki listening http://0.0.0.0:{port}  kb={kb}", file=sys.stderr)
-    HTTPServer(("0.0.0.0", port), H).serve_forever()
+    # 启动预检: 配置/索引错误暴露在启动期而非第一个请求(review C2: 原惰性初始化
+    # 让"第一个请求杀死进程"成为可达路径)。失败抛 KBError, main() 转退出码。
+    try:
+        shared["con"] = ensure_index_loaded(kb)
+        shared["meta"] = dict(
+            shared["con"].execute("SELECT key, value FROM meta").fetchall())
+    except Exception as e:
+        raise KBError(f"serve 预检失败(先 build? {kb}): {e}") from e
+
+    if not token and host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"[warn] 未设 SAGWIKI_TOKEN 且绑定 {host}: 任何能连到本端口的人都可读取全库",
+              file=sys.stderr)
+    print(f"sagwiki listening http://{host}:{port}  kb={kb}  "
+          f"token={'on' if token else 'off'}", file=sys.stderr)
+    HTTPServer((host, port), H).serve_forever()
 
 
 def remote(base: str, mode: str, query: str, k: int):
     path = {"search": "/search", "deep": "/deep", "ask": "/ask"}[mode]
     url = f"{base.rstrip('/')}{path}?q={requests.utils.quote(query)}&k={k}"
-    r = requests.get(url, timeout=300, proxies={"http": None, "https": None})
+    tok = os.environ.get("SAGWIKI_TOKEN", "").strip()
+    headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+    r = requests.get(url, timeout=300, headers=headers,
+                     proxies={"http": None, "https": None})
     r.raise_for_status()
     res = r.json()
     print_hits(res) if mode != "ask" else (
@@ -958,39 +1005,47 @@ def main():
     e = sub.add_parser("emb"); e.add_argument("kb_dir")
     e.add_argument("--url", default=None, help="覆盖 EMB_BASE_URL")
     sv = sub.add_parser("serve"); sv.add_argument("kb_dir"); sv.add_argument("--port", type=int, default=8770)
+    sv.add_argument("--host", default="127.0.0.1",
+                    help="绑定地址(默认 127.0.0.1 仅本机; 0.0.0.0 对局域网暴露, "
+                         "强烈建议同时设 SAGWIKI_TOKEN 环境变量启用 Bearer 鉴权)")
     rm = sub.add_parser("remote"); rm.add_argument("server"); rm.add_argument("mode",
                                         choices=["search", "deep", "ask"]); rm.add_argument("query")
     rm.add_argument("--k", type=int, default=5)
     a = ap.parse_args()
 
-    if a.cmd == "build":
-        exts = [e if e.startswith(".") else f".{e}" for e in a.ext.split(",")]
-        out = build(a.kb_dir, a.src_dir, exts)
-        print(json.dumps(out, ensure_ascii=False, indent=1))
-    elif a.cmd == "info":
-        cmd_info(a.kb_dir)
-    elif a.cmd == "emb":
-        print(json.dumps(build_emb(a.kb_dir, a.url), ensure_ascii=False, indent=1))
-    elif a.cmd in ("search", "deep", "ask"):
-        if a.cmd == "search" and a.hybrid:
-            res = hybrid_search(a.kb_dir, a.query, a.k)
-        elif a.cmd == "ask":
-            res = ask(a.kb_dir, a.query, a.k,
-                      hybrid=getattr(a, "hybrid", False),
-                      strict=getattr(a, "strict", False),
-                      neighbor=getattr(a, "neighbor", False))
-        else:
-            res = {"search": fast_search, "deep": deep_search, "ask": ask}[a.cmd](a.kb_dir, a.query, a.k)
-        if a.cmd == "ask":
-            print(res["answer"])
-            for c in res["citations"]:
-                print(f"  [{c['n']}] {c['path']}@{c['offset']}")
-        else:
-            print_hits(res, a.json)
-    elif a.cmd == "serve":
-        serve(a.kb_dir, a.port)
-    elif a.cmd == "remote":
-        remote(a.server, a.mode, a.query, a.k)
+    try:
+        if a.cmd == "build":
+            exts = [e if e.startswith(".") else f".{e}" for e in a.ext.split(",")]
+            out = build(a.kb_dir, a.src_dir, exts)
+            print(json.dumps(out, ensure_ascii=False, indent=1))
+        elif a.cmd == "info":
+            cmd_info(a.kb_dir)
+        elif a.cmd == "emb":
+            print(json.dumps(build_emb(a.kb_dir, a.url), ensure_ascii=False, indent=1))
+        elif a.cmd in ("search", "deep", "ask"):
+            if a.cmd == "search" and a.hybrid:
+                res = hybrid_search(a.kb_dir, a.query, a.k)
+            elif a.cmd == "ask":
+                res = ask(a.kb_dir, a.query, a.k,
+                          hybrid=getattr(a, "hybrid", False),
+                          strict=getattr(a, "strict", False),
+                          neighbor=getattr(a, "neighbor", False))
+            else:
+                res = {"search": fast_search, "deep": deep_search, "ask": ask}[a.cmd](a.kb_dir, a.query, a.k)
+            if a.cmd == "ask":
+                print(res["answer"])
+                for c in res["citations"]:
+                    print(f"  [{c['n']}] {c['path']}@{c['offset']}")
+            else:
+                print_hits(res, a.json)
+        elif a.cmd == "serve":
+            serve(a.kb_dir, a.port, a.host)
+        elif a.cmd == "remote":
+            remote(a.server, a.mode, a.query, a.k)
+    except KBError as e:
+        # 库层可预期错误(缺配置/缺索引/缺库)统一转退出码, 不打 traceback
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

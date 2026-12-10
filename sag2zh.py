@@ -18,17 +18,13 @@
 """
 import json
 import os
-import re
 import shutil
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
 
 import duckdb
-import jieba
-import requests
 
 BASE = Path(__file__).resolve().parent
 # 本地构建的 duckdb-tantivy 扩展路径(开源环境不设默认, 必须显式 export)
@@ -43,38 +39,30 @@ RUNS_DIR = Path(os.environ.get("SAG2ZH_RUNS_DIR", "runs"))
 # 裁判(JEV): OpenAI 兼容端点, 全部来自环境变量, 默认留空。
 #   JUDGE_BASE_URL  形如 http://<host>:<port>/v1, 自动拼接 /chat/completions
 #   JUDGE_MODEL     端点接受的任何模型名
+#   LLM_API_KEY     端点需要鉴权时(如 gpt-load :3001); 未设则不带 Authorization 头
 # 两者任一为空时 search 自动降级为纯 BM25(=baseline), 并在审计中如实记录。
 JUDGE_BASE_URL = os.environ.get("JUDGE_BASE_URL", "").strip()
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "").strip()
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "").strip()
 JUDGE_URL = f"{JUDGE_BASE_URL.rstrip('/')}/chat/completions" if JUDGE_BASE_URL else ""
+# JEV prompt(本侧 A/B 对照实验选定, 见 examples/abtest_prompt_v*.py)——
+# 与 sagwiki 的语义分叉点, 刻意不统一(sag_core 头注 #2); 机制在 sag_core.Judge。
 JUDGE_SYS = ("你是证据判决器。只输出一个 0 到 1 之间的概率数字,"
              "表示候选段落是否为回答问题所必需的证据。不要输出其他任何文字。")
-JUDGE_TIMEOUT = 30
-JUDGE_WORKERS = 4
 
-INITIAL_TOP_K = 10
-EXPAND_MAX_TERMS = 5
-EXPAND_MAX_NEW = 10
-EXPAND_ROUNDS = 2
-SEED_K = 2            # 每轮取 JEV 最高的 K 个未扩展种子
-CONTEXT_K = 2         # 裁判上下文携带上一轮 top K 段落
-
-# 停用词:查询回退阶梯 L1 与扩展词抽取共用
-STOP = set("""
-的 了 是 在 和 与 及 或 等 为 被 把 从 到 向 对 着 就 都 而 也 很 太 最 吗 呢 吧 啊 哦 嗯
-哪 哪些 哪个 哪种 什么 哪里 哪儿 怎么 怎样 如何 为什么 为何 啥 由于 关于 作为 通过 按照
-根据 位于 属于 所在 开 由 于 内 中 里 旁 上 下 有 没有 可以 能够 将 这 那 这个 那个
-一个 一种 一座 一家 哪类 哪届 我国 哪条 所以 如果 虽然 但是 然后 因为 目前 现在 最近
-曾经 已经 一直 非常 比较 更加 更多 其他 一些 以及 人 所 届 类 条 种 名 位 张 支 块 边 外
-""".split())
-DF_CAP_RATIO = 0.1      # 扩展词: df > N*0.1 视为过频, 丢弃
-PREFIX_VARIANT = True   # 扩展词: 3 字全中文词追加 2 字前缀变体(修“陈默于”失配)
+# 算法常量/停用词/分词/Judge 机制/扩展词/round-robin/frontier/判分池: sag_core 共享
+from sag_core import (  # noqa: E402
+    INITIAL_TOP_K, EXPAND_MAX_NEW, EXPAND_ROUNDS, SEED_K, JUDGE_TIMEOUT,
+    STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
+    build_query_terms, interleave_new, frontier_ids as pick_frontier, score_pool,
+)
+from sag_core import Judge as _CoreJudge  # noqa: E402
 
 
 # ---------------------------------------------------------------- 基础设施
 def connect_db():
     """新进程需重新把持久目录注册进进程内 registry: tantivy_load_index。
-    若本进程已建过(名字冲突)则吞掉 —— 两种情况都可用。"""
+    若本进程已建过(名字冲突)则容忍 —— 两种情况都可用。"""
     if not EXT_PATH:
         raise SystemExit(
             "TANTIVY_EXT_PATH 未设置: 请先 export 指向本地构建的 tantivy.duckdb_extension "
@@ -91,14 +79,11 @@ def connect_db():
     return con
 
 
-def jieba_tokens(s: str) -> list[str]:
-    """python jieba 分词(与扩展内 jieba-rs 词表略有差异, 属已知限制); 去标点/空白, 小写。"""
-    out = []
-    for t in jieba.cut(s):
-        t = t.strip().lower()
-        if t and re.search(r"[\w\u4e00-\u9fff]", t):
-            out.append(t)
-    return out
+def _new_run_tag() -> str:
+    """审计 runs 目录唯一名: 秒级时间戳同秒碰撞会互相截断 audit.jsonl(review C5,
+    与 sagwiki 同一修复), 加微秒+随机后缀。"""
+    return (datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            + "-" + os.urandom(3).hex())
 
 
 def load_corpus() -> dict:
@@ -152,13 +137,21 @@ def ladder_search(con, query: str, df: dict[str, int], n_docs: int,
                    hit_ids=[h[0] for h in hits[:20]])
         return hits
 
-    # L0: 原文直传(AND)
-    hits = con.execute(
-        "SELECT doc_id, score FROM tantivy_search_index('sag2zh', ?, top_k:=?)",
-        [query, 1000]).fetchall()
-    attempts.append({"level": "L0", "query": query, "per_term": [
-        {"term": "(原文)", "hits": len(hits), "ids": [h[0] for h in hits]}]})
-    audit.emit("ladder", level="L0", query=query, hits=len(hits),
+    # L0: 原文直传(AND)。tantivy 解析器遇反引号/括号等特殊字符会抛 Syntax Error
+    # 整查询崩溃——解析失败时回退 jieba token(只含中英文/数字, 解析器安全;
+    # BM25 本是 token 级, 语义等价)。与 sagwiki b4c5ec4 同一修复, 回灌(review C3)
+    try:
+        hits = con.execute(
+            "SELECT doc_id, score FROM tantivy_search_index('sag2zh', ?, top_k:=?)",
+            [query, 1000]).fetchall()
+        l0_query = query
+    except Exception:
+        hits = q(tokens) if tokens else []
+        l0_query = " ".join(tokens) or query
+    attempts.append({"level": "L0", "query": l0_query, "per_term": [
+        {"term": "(原文)" if l0_query == query else "(jieba回退)",
+         "hits": len(hits), "ids": [h[0] for h in hits]}]})
+    audit.emit("ladder", level="L0", query=l0_query, hits=len(hits),
                hit_ids=[h[0] for h in hits[:20]])
     if hits:
         return hits, attempts
@@ -194,94 +187,30 @@ def ladder_search(con, query: str, df: dict[str, int], n_docs: int,
 
 
 # ---------------------------------------------------------------- 裁判
-class Judge:
+def _build_user(question: str, passage: str, context: str) -> str:
+    """本侧 JEV user 模板(A/B 对照实验选定, 见 examples/abtest_prompt_v*.py;
+    与 sagwiki 模板语义分叉, 刻意不统一 — sag_core 头注 #2)。"""
+    user = (
+        f"问题:{question}\n\n"
+        "本题是多跳问题:回答需要把多个段落依次串联(例如“A在X市”+“X市在Y省”+“Y省在Z区域”)。"
+        "候选段落只要提供了问题本身尚未包含的新实体或新关系(即使它与问题用词重叠),"
+        "就是对推理链必需的。\n\n"
+        f"候选段落:{passage}"
+    )
+    if context:
+        user += f"\n\n已选上下文:{context}"
+    user += ("\n\n请判断:候选段落是否为回答该问题不可或缺的一环"
+             "(包括“不能单独回答问题,但是衔接上下跳所必需”的情况)。")
+    return user
+
+
+class Judge(_CoreJudge):
+    """薄壳: 绑定本侧端点配置 + prompt; 机制(重试/解析/clamp/计数锁/JudgeDown)
+    在 sag_core.Judge(review P2-10)。"""
+
     def __init__(self):
-        self.session_ok = True
-        self.calls = 0
-        self.errors = 0
-        self.latencies = []
-
-    def _post(self, user: str) -> str:
-        r = requests.post(
-            JUDGE_URL,
-            json={"model": JUDGE_MODEL,
-                  "messages": [{"role": "system", "content": JUDGE_SYS},
-                               {"role": "user", "content": user}],
-                  "temperature": 0, "max_tokens": 8},
-            timeout=JUDGE_TIMEOUT, proxies={"http": None, "https": None})
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
-
-    def score(self, question: str, passage: str, context: str = ""):
-        """返回 (p, raw, err); 解析失败重试1次记 0.5; 网络挂→抛 JudgeDown。
-        用户内容 = 问题+候选段落+上下文(任务规范); 多跳说明经对照实验选定(见报告)。"""
-        # 用户内容 = 问题+候选段落+上下文(任务规范); 多跳判定说明经 A/B 对照实验选定(见报告)
-        user = (
-            f"问题:{question}\n\n"
-            "本题是多跳问题:回答需要把多个段落依次串联(例如“A在X市”+“X市在Y省”+“Y省在Z区域”)。"
-            "候选段落只要提供了问题本身尚未包含的新实体或新关系(即使它与问题用词重叠),"
-            "就是对推理链必需的。\n\n"
-            f"候选段落:{passage}"
-        )
-        if context:
-            user += f"\n\n已选上下文:{context}"
-        user += ("\n\n请判断:候选段落是否为回答该问题不可或缺的一环"
-                 "(包括“不能单独回答问题,但是衔接上下跳所必需”的情况)。")
-        last_err = ""
-        raw = ""
-        for attempt in (1, 2):
-            t0 = time.time()
-            try:
-                raw = self._post(user)
-                dt = time.time() - t0
-                self.calls += 1
-                self.latencies.append(dt)
-                m = re.search(r"0*(\d+(?:\.\d+)?|\.\d+)", raw.strip())
-                if m:
-                    p = float(m.group(1))
-                    return (min(max(p, 0.0), 1.0), raw, None)
-                last_err = f"unparseable:{raw!r}"
-            except Exception as e:  # noqa: BLE001
-                self.errors += 1
-                last_err = f"{type(e).__name__}:{e}"
-                if attempt == 2:
-                    raise JudgeDown(last_err) from e
-            if attempt == 2:
-                self.errors += 1
-                return (0.5, raw, last_err)
-        return (0.5, raw, last_err)
-
-
-class JudgeDown(Exception):
-    pass
-
-
-# ---------------------------------------------------------------- 扩展词
-def expansion_terms(query_tokens: list[str], seeds: list[dict],
-                    df: dict[str, int], n_docs: int) -> list[dict]:
-    """SAG2 expansion_terms 简化: TF·IDF × (0.5+0.5·seed_jev/max_jev)。"""
-    import math
-    max_jev = max([0.0, *(s["jev"] for s in seeds)])
-    qset = set(query_tokens)
-    ranked = {}
-    for s in seeds:
-        weight = 0.5 + 0.5 * (s["jev"] / max_jev if max_jev > 0 else 0.0)
-        toks = jieba_tokens(s["text"])
-        tf_map = {}
-        for t in toks:
-            tf_map[t] = tf_map.get(t, 0) + 1
-        for term, tf in tf_map.items():
-            if term in qset or term in STOP or len(term) == 1:
-                continue
-            d = df.get(term, 0)
-            if d == 0 or d == n_docs or d > n_docs * DF_CAP_RATIO:
-                continue
-            idf = math.log(1 + (n_docs - d + 0.5) / (d + 0.5))
-            score = (1 + math.log(tf)) * idf * weight
-            if term not in ranked or score > ranked[term]["score"]:
-                ranked[term] = {"term": term, "score": score, "tf": tf,
-                                "df": d, "seed_id": s["id"]}
-    return sorted(ranked.values(), key=lambda x: -x["score"])[:EXPAND_MAX_TERMS]
+        super().__init__(JUDGE_URL, JUDGE_MODEL, JUDGE_SYS, _build_user,
+                         timeout=JUDGE_TIMEOUT, api_key=LLM_API_KEY)
 
 
 # ---------------------------------------------------------------- 审计
@@ -329,15 +258,19 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                     "initial_top10": initial_top10, "degraded": True,
                     "pool": {}}
 
-        # hop0 JEV(上下文空)
-        scored = _score_pool(judge, question, list(pool.values()), "", audit, "hop0")
+        def emit_jev(stage, results):
+            audit.emit("jev", n=len(results), round=stage,
+                       scores=[{"id": r["id"], "p": r["jev"], "raw": r["raw"],
+                                "err": r["err"]} for r in results])
+
+        # hop0 JEV(上下文空); 逐候选失败隔离 + 全败 JudgeDown 在 sag_core.score_pool
+        scored = score_pool(judge, question, list(pool.values()), texts,
+                            "", "hop0", emit_jev)
         for c in scored:
             pool[c["id"]]["jev"] = c["jev"]
 
         # 只从裁判标记为“必需证据”(p>0) 的段落抽扩展词(SAG2 frontier 的 PoC 变体)
-        frontier_ids = [c["id"] for c in
-                        sorted(scored, key=lambda x: (-x["jev"], x["id"]))
-                        if c["jev"] > 0][:SEED_K]
+        frontier_ids = pick_frontier(scored, SEED_K)
         if not frontier_ids:
             audit.emit("expand_skip", hop=0, reason="no_evidence_seed")
         expanded = set()
@@ -358,42 +291,29 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                 audit.emit("expand_skip", hop=hop, reason="no_terms")
                 break
 
-            # 扩展查询: 原词 + 变体
-            #  (a) 省市区后缀词去后缀(修 jieba 粒度失配: 杭州市→杭州)
-            #  (b) 3 字全中文词加 2 字前缀(修“陈默于”类分词失配: 陈默于→陈默)
-            query_terms: list[tuple[str, bool]] = []
-            for t in terms:
-                term = t["term"]
-                query_terms.append((term, False))
-                if len(term) >= 3 and term[-1] in "市区省县州" and term[:-1] not in STOP:
-                    query_terms.append((term[:-1], True))
-                elif (PREFIX_VARIANT and len(term) == 3
-                      and all("\u4e00" <= c <= "\u9fff" for c in term)
-                      and term[:2] not in STOP):
-                    query_terms.append((term[:2], True))
-
-            new: dict[int, dict] = {}
+            query_terms = build_query_terms(terms)
+            # 逐词检索 + attributed 过滤(首词优先) + 真 round-robin 交错(sag_core)
             per_term = []
-            # round-robin: 按词轮次取各词检索结果
+            per_term_hits: list[tuple[str, list[tuple[int, float]]]] = []
+            attributed: set[int] = set()
             for s, is_variant in query_terms:
                 t0 = time.time()
-                hits_t = con.execute(
-                    "SELECT doc_id, score FROM tantivy_search_index('sag2zh', ?, top_k:=10)",
-                    [s]).fetchall()
-                new_here = [h for h in hits_t if h[0] not in seen]
+                hits_t = search_term(con, "sag2zh", s)
+                new_here = [(did, sc) for did, sc in hits_t
+                            if did not in seen and did not in attributed]
+                attributed.update(did for did, _ in new_here)
                 per_term.append({"term": s, "variant": is_variant,
                                  "hits": len(hits_t),
-                                 "new": [h[0] for h in new_here]})
+                                 "new": [did for did, _ in new_here]})
                 audit.emit("expand_search", hop=hop, term=s,
                            variant=is_variant,
-                           hits=len(hits_t), new=[h[0] for h in new_here],
+                           hits=len(hits_t), new=[did for did, _ in new_here],
                            ms=round((time.time() - t0) * 1000, 1))
-                for i, (did, sc) in enumerate(new_here):
-                    if did in new:
-                        continue
-                    new[did] = {"id": did, "text": texts[did], "bm25": sc,
-                                "jev": None, "hop": hop, "exp_term": s}
-            new_list = list(new.values())[:EXPAND_MAX_NEW]
+                per_term_hits.append((s, new_here))
+            new_list: list[dict] = [
+                {"id": did, "text": texts[did], "bm25": sc,
+                 "jev": None, "hop": hop, "exp_term": s}
+                for (s, did, sc) in interleave_new(per_term_hits, EXPAND_MAX_NEW)]
             for c in new_list:
                 pool[c["id"]] = c
                 seen.add(c["id"])
@@ -403,13 +323,11 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                 break
 
             context = "\n".join(context_texts)
-            scored = _score_pool(judge, question, new_list, context, audit,
-                                 f"hop{hop}")
+            scored = score_pool(judge, question, new_list, texts, context,
+                                f"hop{hop}", emit_jev)
             for c in scored:
                 pool[c["id"]]["jev"] = c["jev"]
-            frontier_ids = [c["id"] for c in
-                            sorted(scored, key=lambda x: (-x["jev"], x["id"]))
-                            if c["jev"] > 0][:SEED_K]
+            frontier_ids = pick_frontier(scored, SEED_K)
             if not frontier_ids:
                 audit.emit("expand_skip", hop=hop + 1, reason="no_evidence_seed")
                 break
@@ -440,22 +358,6 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         con.close()
 
 
-def _score_pool(judge: Judge, question: str, candidates: list[dict],
-                context: str, audit: Audit, stage: str) -> list[dict]:
-    def one(c):
-        p, raw, err = judge.score(question, c["text"], context)
-        return {"id": c["id"], "jev": p, "raw": raw, "err": err}
-
-    out = []
-    with ThreadPoolExecutor(max_workers=JUDGE_WORKERS) as ex:
-        for r in ex.map(one, candidates):
-            out.append(r)
-    audit.emit("jev", n=len(out), round=stage,
-               scores=[{"id": r["id"], "p": r["jev"], "raw": r["raw"],
-                        "err": r["err"]} for r in out])
-    return out
-
-
 # ---------------------------------------------------------------- CLI
 def main():
     if len(sys.argv) < 2:
@@ -464,11 +366,10 @@ def main():
     cmd = sys.argv[1]
     corpus = load_corpus()
     if cmd == "build":
-        if DF_PATH.exists():
-            df = json.loads(DF_PATH.read_text())
-        else:
-            df = corpus_df(corpus)
-            DF_PATH.write_text(json.dumps(df, ensure_ascii=False, indent=0))
+        # 无条件重算 df: tantivy 索引是全量重建的, 复用旧 df 会让 L2/L3 选词与
+        # 扩展词过滤同新语料错位(review IR#6; 100 docs 成本可忽略)
+        df = corpus_df(corpus)
+        DF_PATH.write_text(json.dumps(df, ensure_ascii=False, indent=0))
         if INDEX_DIR.exists():
             shutil.rmtree(INDEX_DIR)
         con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
@@ -488,7 +389,7 @@ def main():
         question = sys.argv[2]
         df = json.loads(DF_PATH.read_text())
         n_docs = len(corpus["docs"])
-        tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+        tag = _new_run_tag()
         audit = Audit(RUNS_DIR / tag / f"audit_{cmd}.jsonl",
                       {"mode": cmd, "question": question})
         judge = None

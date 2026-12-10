@@ -10,7 +10,10 @@
   满足 (∈SAG2终榜top5 且 ∉初始top10) 的对数 / 该集合的二跳 gold 对总数
 - 裁判用量/降级计数(如实标注)
 
-产物: runs/<ts>/results.json + results.md(可断点续跑: 重跑自动跳过已完成 qid)
+产物: runs/<ts>/results.json + results.md
+断点续跑: 默认自动续跑 runs/ 下最近一个含 results.json 的目录(跳过已完成 qid);
+  --fresh 强制新建目录(原实现 ts 每次重新生成, 跨进程 results.exists() 永假,
+  续跑是死代码 — review 2026-12-10 B2)
 """
 import argparse
 import json
@@ -32,15 +35,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true",
                     help="只跑第一题 C1(端到端冒烟)")
+    ap.add_argument("--fresh", action="store_true",
+                    help="不复用最近 run 目录, 强制新建(默认断点续跑)")
     args = ap.parse_args()
 
     corpus = S.load_corpus()
     df = json.loads(S.DF_PATH.read_text())
     texts = S.doc_by_id(corpus)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    run_dir = S.RUNS_DIR / ts
+    # 断点续跑: 找 runs/ 下最近一个含 results.json 的目录续跑; 没有则新建时间戳目录
+    if args.fresh or not S.RUNS_DIR.exists():
+        run_dir = S.RUNS_DIR / S._new_run_tag()
+    else:
+        cands = [d for d in S.RUNS_DIR.iterdir()
+                 if d.is_dir() and (d / "results.json").exists()]
+        run_dir = (max(cands, key=lambda d: d.stat().st_mtime) if cands
+                   else S.RUNS_DIR / S._new_run_tag())
     run_dir.mkdir(parents=True, exist_ok=True)
     results = run_dir / "results.json"
+    print(f"[run] {run_dir}{'(续跑)' if results.exists() else ''}",
+          file=sys.stderr)
 
     done = {}
     if results.exists():  # 断点续跑
@@ -85,15 +98,19 @@ def main():
         t0 = time.time()
         sres = S.run_sag2(q["question"], qid, corpus, df, audit, judge)
         elapsed = time.time() - t0
-        audit.emit("judge_usage", calls=judge.calls, errors=judge.errors,
-                   avg_latency_s=round(
-                       sum(judge.latencies) / max(1, len(judge.latencies)), 3),
-                   latencies=[round(x, 3) for x in judge.latencies])
+        # judge=None(未配置裁判)时全部按 0 计 — 原实现直接解引用 judge.calls,
+        # 文档承诺的"降级冒烟"路径一跑就 AttributeError(review C6/B1)
+        j_calls = judge.calls if judge else 0
+        j_errors = judge.errors if judge else 0
+        j_lats = list(judge.latencies) if judge else []
+        audit.emit("judge_usage", calls=j_calls, errors=j_errors,
+                   avg_latency_s=round(sum(j_lats) / max(1, len(j_lats)), 3),
+                   latencies=[round(x, 3) for x in j_lats])
         audit.close()
 
-        total_judge_calls += judge.calls
-        total_judge_errors += judge.errors
-        latencies.extend(judge.latencies)
+        total_judge_calls += j_calls
+        total_judge_errors += j_errors
+        latencies.extend(j_lats)
 
         rec = {
             "qid": qid, "question": q["question"], "hops": q["hops"],
@@ -105,8 +122,8 @@ def main():
             "sag2_top5_texts": [texts[i] for i in sres["final_top5"]],
             "sag2_initial_top10": sres["initial_top10"],
             "sag2_degraded": sres["degraded"],
-            "judge_calls": judge.calls, "judge_errors": judge.errors,
-            "judge_latencies": [round(x, 3) for x in judge.latencies],
+            "judge_calls": j_calls, "judge_errors": j_errors,
+            "judge_latencies": [round(x, 3) for x in j_lats],
             "recall5_baseline": recall5(q["gold"], b_top5),
             "recall5_sag2": recall5(q["gold"], sres["final_top5"]),
             "elapsed_s": round(elapsed, 1),
@@ -120,12 +137,12 @@ def main():
         rec["second_hop_pairs"] = pairs
         done[qid] = rec
 
-        json.dump({"as_of": datetime.now().isoformat(), "per_question":
-                   list(done.values())},
-                  open(results, "w", encoding="utf-8"),
-                  ensure_ascii=False, indent=1)
+        with open(results, "w", encoding="utf-8") as f:
+            json.dump({"as_of": datetime.now().isoformat(),
+                       "per_question": list(done.values())},
+                      f, ensure_ascii=False, indent=1)
         print(f"[{qid}] rec base={rec['recall5_baseline']:.2f} "
-              f"sag2={rec['recall5_sag2']:.2f} calls={judge.calls} "
+              f"sag2={rec['recall5_sag2']:.2f} calls={j_calls} "
               f"degraded={rec['sag2_degraded']} {rec['elapsed_s']}s", flush=True)
 
     # ---------------- 汇总
@@ -181,9 +198,9 @@ def main():
         },
         "run_dir": str(run_dir),
     }
-    json.dump({"summary": summary, "per_question": ps},
-              open(results, "w", encoding="utf-8"),
-              ensure_ascii=False, indent=1)
+    with open(results, "w", encoding="utf-8") as f:
+        json.dump({"summary": summary, "per_question": ps},
+                  f, ensure_ascii=False, indent=1)
 
     # results.md
     lines = ["# 评测结果(SAG2 PoC vs 纯 BM25)", "",
