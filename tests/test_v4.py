@@ -106,3 +106,20 @@ def test_expand_mode_env_switch_exists():
     src = (ROOT / "sag2zh.py").read_text(encoding="utf-8")
     assert 'SAG2ZH_EXPAND_MODE' in src
     assert 'SAG2ZH_RERANK_JUDGE' in src
+
+
+def test_parse_listwise_scores_and_needed():
+    raw = '{"needed":[3,7],"scores":{"3":1.0,"7":0.8}}'
+    out = sag2zh._parse_listwise(raw, 10)
+    assert out[3] == 1.0 and out[7] == 0.8
+
+
+def test_parse_listwise_fills_missing_from_needed():
+    raw = '{"needed":[2,5],"scores":{}}'
+    out = sag2zh._parse_listwise(raw, 10)
+    assert out[2] >= out[5] > 0
+
+
+def test_parse_listwise_rejects_garbage():
+    assert sag2zh._parse_listwise("no json here", 10) == {}
+    assert sag2zh._parse_listwise('{"scores":{"99":1.0}}', 10) == {}

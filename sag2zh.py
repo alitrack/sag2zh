@@ -143,7 +143,8 @@ def entity_expansion_terms(seeds, df, n_docs, query_tokens, limit=None):
     ranked = {}
     for s_ in seeds:
         w = 0.5 + 0.5 * ((s_["jev"] or 0.0) / max_jev if max_jev > 0 else 0.0)
-        for m in re.finditer(r"\b([A-Z][a-zA-Z\-']+(?:\s+[A-Z][a-zA-Z\-']+){0,3})\b", s_["text"]):
+        flat = " ".join(s_["text"].split())
+        for m in re.finditer(r"\b([A-Z][a-zA-Z\-']+(?:\s+[A-Z][a-zA-Z\-']+){0,3})\b", flat):
             term = m.group(1).strip()
             if term in EN_STOPCAP or len(term) < 3:
                 continue
@@ -530,7 +531,9 @@ def main():
                       {"mode": cmd, "question": question})
         judge = None
         if cmd == "search":
-            if os.environ.get("SAG2ZH_RERANK_JUDGE") == "1":
+            if os.environ.get("SAG2ZH_LISTWISE_JUDGE") == "1":
+                judge = ListwiseJudge()
+            elif os.environ.get("SAG2ZH_RERANK_JUDGE") == "1":
                 judge = RerankJudge()
             elif JUDGE_BASE_URL and JUDGE_MODEL:
                 judge = Judge()
@@ -660,6 +663,101 @@ class RerankJudge(Judge):
                             "raw": f"{pr:.4f}", "err": None})
         return out
 
+
+
+SYS_LISTWISE = ("你是证据判决器。你要把一组候选段落放在一起联合判断：哪些是回答该问题"
+                "所必需的证据（可直接回答，或作为多跳推理链的中间识别事实）。"
+                "必须相互比较，不要孤立地给每条判 0。只输出 JSON，不要解释。")
+
+
+def _parse_listwise(raw, n):
+    """解析 {"needed":[...], "scores":{...}}；needed 里没给分的按排序补分。"""
+    start, end = raw.find("{"), raw.rfind("}")
+    obj = None
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(raw[start:end + 1])
+        except Exception:  # noqa: BLE001
+            obj = None
+    if not isinstance(obj, dict):
+        return {}
+    out = {}
+    sc = obj.get("scores") or {}
+    if isinstance(sc, dict):
+        for k, v in sc.items():
+            try:
+                i = int(str(k).strip("[]\" "))
+            except ValueError:
+                continue
+            if 1 <= i <= n and isinstance(v, (int, float)):
+                out[i] = max(0.0, min(1.0, float(v)))
+    needed = obj.get("needed") or []
+    if isinstance(needed, list):
+        for rank, v in enumerate(needed):
+            try:
+                i = int(v)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= i <= n and i not in out:
+                out[i] = max(0.2, 1.0 - 0.15 * rank)
+    return out
+
+
+class ListwiseJudge(Judge):
+    """集合联合判分（JEV 的 listwise 形态）：一次看全部候选，先排序再给相对分。
+
+    与 pointwise 裁判的区别：模型同时看到候选集合与已选证据，做相互比较，避免逐条
+    独立打分时大量硬判 0。环境变量 SAG2ZH_LISTWISE_MAX / SAG2ZH_LISTWISE_CHARS 控制
+    参与联合判分的候选数与单条截断长度。
+    """
+
+    batch = True
+
+    def __init__(self):
+        super().__init__()
+        self.max_cand = int(os.environ.get("SAG2ZH_LISTWISE_MAX", "30"))
+        self.chars = int(os.environ.get("SAG2ZH_LISTWISE_CHARS", "400"))
+
+    def score_many(self, question, items, context=""):
+        import requests
+        items = items[: self.max_cand]
+        lines = []
+        for i, it in enumerate(items, 1):
+            lines.append(f"[{i}] " + " ".join(it["text"][: self.chars].split()))
+        user = f"问题:{question}\n\n"
+        if context:
+            user += f"已选证据(仅供衔接事实):\n{context[:1500]}\n\n"
+        user += "候选段落:\n" + "\n".join(lines)
+        user += (
+            "\n\n任务:联合判断这组候选。先找出「构成完整答案链所必需」的候选编号(按重要性降序)，"
+            "再给每个候选一个 0-1 的相对分数(最必要=1.0，无关=0)。"
+            "中间识别事实算必需；仅话题相关或可选背景不算。"
+            '\n只输出 JSON: {"needed":[3,7],"scores":{"1":0.0,"3":1.0,"7":0.8}}')
+        body = {"model": self.model, "messages": [
+            {"role": "system", "content": SYS_LISTWISE},
+            {"role": "user", "content": user}],
+            "max_tokens": 512, "temperature": 0}
+        body.update(self.extra_body or {})
+        headers = {"Content-Type": "application/json"}
+        headers.update(self._headers())
+        for _ in (1, 2):
+            try:
+                r = requests.post(self.url, json=body, headers=headers, timeout=self.timeout)
+                raw = r.json()["choices"][0]["message"].get("content") or ""
+            except Exception:  # noqa: BLE001
+                continue
+            scores = _parse_listwise(raw, len(items))
+            if scores:
+                with self._lock:
+                    self.calls += 1
+                return [{"id": it["id"], "jev": scores.get(i + 1, 0.0),
+                         "raw": raw[:200], "err": None} for i, it in enumerate(items)]
+        # 解析失败 → 逐条兜底，绝不静默判 0
+        out = []
+        for it in items:
+            p, rw, err = self.score(question, it["text"], context)
+            out.append({"id": it["id"], "jev": p, "raw": rw, "err": err})
+        return out
 
 if __name__ == "__main__":
     main()
