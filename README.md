@@ -99,6 +99,9 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 | `SAG2ZH_RUNS_DIR` | `./runs` | 审计/结果输出目录(相对当前工作目录) |
 | `SAG2ZH_CORPUS` | `data/corpus.json` | 语料路径 |
 | `SAG2ZH_DF` | `data/df_table.json` | 词 df 表路径 |
+| `SAG2ZH_RERANK_JUDGE` | 空 | `=1` 时用本地 cross-encoder 裁判（`SAG2ZH_RERANK_MODEL` 指向 Qwen3-Reranker 目录），无需 JUDGE_BASE_URL |
+| `SAG2ZH_INITIAL_TOP_K` | `10` | 首跳候选数；官方 SAG2 为 100，放宽可提升召回（本机 MuSiQue 1,000 题 R@5 44.55→52.80） |
+| `SAG2ZH_EXPAND_MODE` | 空 | `=entity` 时扩展词改用大写实体短语（对齐 SAG2 capitalized-names 配方；同基准 52.80→55.36） |
 
 `data/corpus.json` 可由 `make_corpus.py` 一键重生成;`data/df_table.json` 是
 `sag2zh.py build` 的副产物(缺失时自动从语料重算),两者都是生成物,改动语料后重跑

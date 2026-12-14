@@ -137,6 +137,14 @@ class Judge:
     def _headers(self):
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
+    def score_many(self, question: str, items: list[dict], context: str = "") -> list[dict]:
+        """逐条调用 score()。子类可覆盖成批量裁判(如本地 cross-encoder)。"""
+        out = []
+        for it in items:
+            p, raw, err = self.score(question, it["text"], context)
+            out.append({"id": it["id"], "jev": p, "raw": raw, "err": err})
+        return out
+
     def score(self, question: str, passage: str, context: str = ""):
         """返回 (p, raw, err); 解析失败重试1次后返回 None(终排沉底, 不再伪装
         0.5 污染排序 — review B3); 网络挂(2 次重试后)→抛 JudgeDown。"""
@@ -309,10 +317,23 @@ def score_pool(judge: "Judge", question: str, candidates: list[dict],
             return {"id": c["id"], "jev": None, "raw": "",
                     "err": f"{type(e).__name__}:{e}"}
 
-    out = []
-    with ThreadPoolExecutor(max_workers=JUDGE_WORKERS) as ex:
-        for r in ex.map(one, candidates):
-            out.append(r)
+    if getattr(judge, "batch", False):
+        try:
+            out = judge.score_many(
+                question,
+                [{"id": c["id"], "text": texts[c["id"]]} for c in candidates],
+                context)
+        except JudgeDown as e:
+            out = [{"id": c["id"], "jev": None, "raw": "",
+                    "err": f"judge_down:{e}"} for c in candidates]
+        except Exception as e:  # noqa: BLE001
+            out = [{"id": c["id"], "jev": None, "raw": "",
+                    "err": f"{type(e).__name__}:{e}"} for c in candidates]
+    else:
+        out = []
+        with ThreadPoolExecutor(max_workers=JUDGE_WORKERS) as ex:
+            for r in ex.map(one, candidates):
+                out.append(r)
     emit_jev(stage, out)
     # F2: 不只"全 judge_down"才算失败。全候选 jev 为 None(空 content/不可解析)
     # 同样说明这一轮没有任何有效判分, 必须走降级语义; 否则调用侧会以
