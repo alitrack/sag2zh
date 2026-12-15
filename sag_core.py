@@ -238,10 +238,17 @@ def build_query_terms(terms: list[dict]) -> list[tuple[str, bool]]:
 
 
 def search_term(con, index_name: str, term: str, top_k: int = 10):
-    """单词 tantivy 查询(扩展检索用; index_name 为自控常量, 非用户输入)。"""
-    return con.execute(
-        f"SELECT doc_id, score FROM tantivy_search_index('{index_name}', ?, "
-        f"top_k:=?)", [term, top_k]).fetchall()
+    """单词 tantivy 查询(扩展检索用; index_name 为自控常量, 非用户输入)。
+
+    实体扩展词可能撞上查询语法保留字(IN/AND/OR/NOT/TO...)触发 Syntax Error——
+    此时返回空而不是让整轮检索崩掉(调用方把它当零命中处理)。
+    """
+    try:
+        return con.execute(
+            f"SELECT doc_id, score FROM tantivy_search_index('{index_name}', ?, "
+            f"top_k:=?)", [term, top_k]).fetchall()
+    except Exception:
+        return []
 
 
 def load_index_safely(con, index_name: str, index_path):

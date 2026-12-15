@@ -123,3 +123,11 @@ def test_parse_listwise_fills_missing_from_needed():
 def test_parse_listwise_rejects_garbage():
     assert sag2zh._parse_listwise("no json here", 10) == {}
     assert sag2zh._parse_listwise('{"scores":{"99":1.0}}', 10) == {}
+
+
+def test_search_term_swallows_query_syntax_error():
+    class Boom:
+        def execute(self, *a, **k):
+            raise RuntimeError("Syntax Error: invalid query: IN ISO")
+
+    assert sag_core.search_term(Boom(), "sag2zh", "IN ISO", 10) == []
