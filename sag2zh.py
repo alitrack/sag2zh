@@ -261,10 +261,53 @@ class Audit:
 
 
 # ---------------------------------------------------------------- 主流程
+def fuse_initial(first, other, limit):
+    """Equal-weight RRF. Keep original BM25 for downstream judge ties."""
+    scores = {}
+    bm25 = {}
+    for hits in (first, other):
+        unique = {}
+        for doc, score in hits:
+            unique.setdefault(doc, score)
+        for rank, (doc, score) in enumerate(unique.items(), 1):
+            scores[doc] = scores.get(doc, 0.0) + 1 / (60 + rank)
+            bm25.setdefault(doc, score)
+    order = sorted(scores, key=lambda doc: (-scores[doc], doc))
+    return [(doc, bm25[doc]) for doc in order[:limit]]
+
+
+def retrieval_mode():
+    mode = os.environ.get("SAG2ZH_RETRIEVAL", "ladder").strip().lower()
+    if mode not in ("ladder", "or", "rrf"):
+        raise ValueError("SAG2ZH_RETRIEVAL must be ladder, or, or rrf")
+    return mode
+
+
+def select_initial(con, question, hits, texts, audit, mode, limit):
+    if mode == "ladder":
+        return hits
+    first = hits[:limit]
+    budget = len(first) or limit
+    query = " OR ".join(jieba_tokens(question))
+    other = con.execute(
+        "SELECT doc_id, score FROM tantivy_search_index('sag2zh', ?, top_k:=?)",
+        [query, 100]).fetchall() if query else []
+    missing = [doc for doc, _ in other if doc not in texts]
+    if missing:
+        audit.emit("dangling", n=len(missing), ids=missing[:20])
+    other = [(doc, sc) for doc, sc in other if doc in texts]
+    selected = other[:budget] if mode == "or" else fuse_initial(first, other, budget)
+    audit.emit("selection", mode=mode, query=query, budget=budget,
+               original=[d for d, _ in first], other=[d for d, _ in other],
+               selected=[d for d, _ in selected])
+    return selected
+
+
 def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
              judge: Judge | None) -> dict:
     texts = doc_by_id(corpus)
     n_docs = len(corpus["docs"])
+    mode = retrieval_mode()
     con = connect_db()
     degraded = False
     # F9: 扩展信号——用户需要区分"裁判判 0/无种子"与"SAG2 实际扩展过"。
@@ -272,6 +315,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
     seed_ids: list[int] = []
     new_candidates = 0
     expansion_skipped = ""
+    hits: list[tuple[int, float]] = []
+    fallback = "pure_bm25" if mode == "ladder" else mode
     try:
         hits, ladder = ladder_search(con, question, df, n_docs, audit)
         # F5: 索引可能比语料新(build 中途失败/手改 corpus)。悬空 doc_id 会让
@@ -280,6 +325,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         if dangling:
             audit.emit("dangling", n=len(dangling), ids=dangling[:20])
             hits = [(did, sc) for did, sc in hits if did in texts]
+        hits = select_initial(con, question, hits, texts, audit, mode, INITIAL_TOP_K)
         audit.emit("initial", n_hits=len(hits),
                    ladder=[a["level"] for a in ladder],
                    top=[{"id": h[0], "score": round(h[1], 4)} for h in hits[:10]])
@@ -292,8 +338,9 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         seen = set(pool)
 
         if judge is None or degraded:
-            final = sorted(hits[:INITIAL_TOP_K], key=lambda h: (-h[1], h[0]))[:5]
-            audit.emit("degraded", reason="judge_unavailable", mode="pure_bm25")
+            final = (sorted(hits[:INITIAL_TOP_K], key=lambda h: (-h[1], h[0]))[:5]
+                     if mode == "ladder" else hits[:5])
+            audit.emit("degraded", reason="judge_unavailable", mode=fallback)
             return {"qid": qid, "final_top5": [h[0] for h in final],
                     "initial_top10": initial_top10, "degraded": True,
                     "expansion_rounds": 0, "seed_ids": [],
@@ -408,8 +455,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                 "pool": {k: {kk: vv for kk, vv in v.items() if kk != "text"}
                          for k, v in pool.items()}}
     except JudgeDown as e:
-        audit.emit("degraded", reason=f"judge_down:{e}", mode="pure_bm25")
-        hits_fallback, _ = ladder_search(con, question, df, n_docs, audit)
+        audit.emit("degraded", reason=f"judge_down:{e}", mode=fallback)
+        hits_fallback = hits
         final = [h[0] for h in hits_fallback[:5]]
         return {"qid": qid, "final_top5": final,
                 "initial_top10": [h[0] for h in hits_fallback[:INITIAL_TOP_K]],
@@ -483,7 +530,7 @@ def main():
             if JUDGE_BASE_URL and JUDGE_MODEL:
                 judge = Judge()
             else:
-                print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: search 降级为纯 BM25(无扩展)。",
+                print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: search 降级为首轮词法检索(无扩展)。",
                       file=sys.stderr)
             res = run_sag2(question, "adhoc", corpus, df, audit, judge)
         else:

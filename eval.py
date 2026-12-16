@@ -39,17 +39,19 @@ def main():
                     help="不复用最近 run 目录, 强制新建(默认断点续跑)")
     args = ap.parse_args()
 
+    mode = S.retrieval_mode()
+    runs = S.RUNS_DIR if mode == "ladder" else S.RUNS_DIR / mode
     corpus = S.load_corpus()
     df = json.loads(S.DF_PATH.read_text())
     texts = S.doc_by_id(corpus)
     # 断点续跑: 找 runs/ 下最近一个含 results.json 的目录续跑; 没有则新建时间戳目录
-    if args.fresh or not S.RUNS_DIR.exists():
-        run_dir = S.RUNS_DIR / S._new_run_tag()
+    if args.fresh or not runs.exists():
+        run_dir = runs / S._new_run_tag()
     else:
-        cands = [d for d in S.RUNS_DIR.iterdir()
+        cands = [d for d in runs.iterdir()
                  if d.is_dir() and (d / "results.json").exists()]
         run_dir = (max(cands, key=lambda d: d.stat().st_mtime) if cands
-                   else S.RUNS_DIR / S._new_run_tag())
+                   else runs / S._new_run_tag())
     run_dir.mkdir(parents=True, exist_ok=True)
     results = run_dir / "results.json"
     print(f"[run] {run_dir}{'(续跑)' if results.exists() else ''}",
@@ -66,7 +68,7 @@ def main():
 
     judge_configured = bool(S.JUDGE_BASE_URL and S.JUDGE_MODEL)
     if not judge_configured:
-        print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: SAG2 侧全部降级纯 BM25(无扩展)。",
+        print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: SAG2 侧全部降级首轮词法检索(无扩展)。",
               file=sys.stderr)
     questions = corpus["questions"]
     if args.quick:
@@ -184,6 +186,7 @@ def main():
                 sag2_hop2_hit += 1
 
     summary = {
+        "retrieval": mode,
         "n_questions": n,
         "recall5_evidence_baseline": round(avg_rec_base, 4),
         "recall5_evidence_sag2": round(avg_rec_sag2, 4),
@@ -214,7 +217,7 @@ def main():
 
     # results.md
     lines = ["# 评测结果(SAG2 PoC vs 纯 BM25)", "",
-             f"- run: `{run_dir}`",
+             f"- run: `{run_dir}`", f"- retrieval: `{mode}`",
              f"- 问题数: {n} | 裁判调用: {total_judge_calls} | 裁判错误: {total_judge_errors} | "
              f"平均延迟: {summary['judge']['avg_latency_s']}s | "
              f"降级问题: {summary['judge']['degraded_questions'] or '无'} | "

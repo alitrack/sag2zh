@@ -73,7 +73,7 @@ python3 make_corpus.py
 export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension
 python3 sag2zh.py build            # 建 index/ 持久索引 + data/df_table.json
 
-# 3) 配置裁判(可选;不配置则 search 自动降级为纯 BM25,行为=baseline)
+# 3) 配置裁判(可选;不配置则 search 使用所选首轮检索,不扩展)
 export JUDGE_BASE_URL=http://<your-openai-compatible-endpoint>/v1   # 自动拼接 /chat/completions
 export JUDGE_MODEL=<model-name>                                     # 端点接受的任意模型
 python3 examples/smoke_judge.py    # 裁判冒烟:应打印 raw='0..1' 的数字
@@ -91,7 +91,7 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `TANTIVY_EXT_PATH` | 无(必设) | 本地构建的 `tantivy.duckdb_extension` 路径 |
-| `JUDGE_BASE_URL` | 空 | OpenAI 兼容 base(如 `http://host:port/v1`);空→裁判不可用,search 降级纯 BM25 |
+| `JUDGE_BASE_URL` | 空 | OpenAI 兼容 base(如 `http://host:port/v1`);空→裁判不可用,search 返回首轮检索结果 |
 | `JUDGE_MODEL` | 空 | 裁判模型名;空→同上 |
 | `JUDGE_MAX_TOKENS` | `64` | 裁判 `max_tokens`;reasoning 模型会先吃 reasoning token,8 会返回空 content |
 | `JUDGE_EXTRA_JSON` | 空 | 透传到裁判请求体的 JSON 对象,如 `{"chat_template_kwargs":{"enable_thinking":false}}`;空 content 会按失败降级,不再静默 |
@@ -106,6 +106,22 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 
 其他例子:`examples/sanity_ext.py`(扩展 sanity:建索引/AND 查询/跨进程持久)、
 `examples/abtest_prompt_v1.py` / `v2.py`(裁判 prompt A/B 对照实验,选型的依据)。
+
+### 首轮候选选择
+
+`SAG2ZH_RETRIEVAL` 默认 `ladder`，沿用 L0–L4 回退。`baseline` 始终走原阶梯。
+`search` 和 `eval.py` 的 SAG2 侧可选以下模式，修改后无需重建索引。
+
+```bash
+SAG2ZH_RETRIEVAL=or python3 sag2zh.py search '供应商 合同 返利'
+SAG2ZH_RETRIEVAL=rrf python3 eval.py --quick --fresh
+```
+
+两种模式都先跑阶梯，以有效命中数为首轮预算，上限 10 条。阶梯无命中时允许 OR 补至 10 条。
+`or` 将 jieba 词项用显式 OR 连接，检索前 100 条，按预算取前几条。
+`rrf` 将阶梯预算内的排名和 OR 前 100 名按文档 ID 融合，每路贡献 `1 / (60 + 名次)`，名次从 1 开始，同分按 ID 升序。
+融合只决定首轮选择。后续裁判同分时仍使用 BM25，双路命中优先取阶梯分值。
+审计中的 `selection` 记录两路 ID 和最终选择。评测续跑分别使用 `runs/`、`runs/or/`、`runs/rrf/`，更换语料或裁判请加 `--fresh`。
 
 ## 评测结果
 
@@ -150,7 +166,7 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
    ——单候选 JEV 没有 SAG2 原版的 evidence 配对语义,无法纠正"看似冗余实则必需"的桥段。
 4. **合成语料**:100 docs / 10 题,结论是 PoC 级(循环跑通 + 方向性收益),无统计显著性;
    在真实中文基准(如 SAG-Benchmark 的数据集)上未验证。
-5. **裁判是运行时依赖**:端点挂 / 未配置 → 自动降级纯 BM25(=基线),无扩展收益,审计如实记录。
+5. **裁判是运行时依赖**:端点挂 / 未配置 → 首轮无可用判分时返回所选词法结果,审计如实记录。
    reasoning 型端点需设 `JUDGE_EXTRA_JSON='{"chat_template_kwargs":{"enable_thinking":false}}'`
    (或等价参数);否则 `max_tokens` 会被 reasoning 吃空,所有候选无有效判分 → 现在会标
    `degraded`(空 content/全 None),不再静默。
