@@ -47,7 +47,19 @@ import jieba
 import requests
 
 # ---------------------------------------------------------------- 常量(两侧原值相同, 已核对)
-INITIAL_TOP_K = 10
+def _env_int(name: str, default: int) -> int:
+    """环境变量整数配置: 空值用默认; 非整数显式报错(不静默回退)。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} 必须是整数, 当前值: {raw!r}")
+
+
+# 首轮候选预算: 默认 10; 1,000 题 MuSiQue 实验用 100 复现口径(见 README tri 节)
+INITIAL_TOP_K = _env_int("SAG2ZH_INITIAL_TOP_K", 10)
 EXPAND_MAX_TERMS = 5
 EXPAND_MAX_NEW = 10
 EXPAND_ROUNDS = 2

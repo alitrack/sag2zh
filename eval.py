@@ -44,6 +44,26 @@ def main():
     corpus = S.load_corpus()
     df = json.loads(S.DF_PATH.read_text())
     texts = S.doc_by_id(corpus)
+    # tri 模式预计算查询向量: 行序=语料 questions 顺序(实验复现口径),
+    # 免查询期嵌入; 未设置时 run_sag2 内走 EMB_BASE_URL 在线嵌入。
+    qvec_map: dict[str, list[float]] = {}
+    if mode == "tri" and S.QUERY_VECTORS:
+        import numpy  # 仅预计算复现路径需要
+        arr = numpy.load(S.QUERY_VECTORS)
+        qs = corpus["questions"]
+        if arr.ndim != 2 or arr.shape[0] != len(qs):
+            raise SystemExit(
+                f"SAG2ZH_QUERY_VECTORS 形状({arr.shape})与 questions 数"
+                f"({len(qs)})不一致: 行序须与语料问题顺序一致")
+        qvec_map = {q["qid"]: arr[i].tolist() for i, q in enumerate(qs)}
+        # review NOTE: qid 重复致 dict 塌缩时, 缺失题会静默回退在线嵌入 —
+        # 预计算路径要求全覆盖, 缺失显式报错
+        missing = [q["qid"] for q in qs if q["qid"] not in qvec_map]
+        if missing:
+            raise SystemExit(
+                f"SAG2ZH_QUERY_VECTORS 未覆盖 qid(重复塌缩?): {missing[:5]}")
+        print(f"[qvec] {S.QUERY_VECTORS} rows={arr.shape[0]} "
+              f"dim={arr.shape[1]}", file=sys.stderr)
     # 断点续跑: 找 runs/ 下最近一个含 results.json 的目录续跑; 没有则新建时间戳目录
     if args.fresh or not runs.exists():
         run_dir = runs / S._new_run_tag()
@@ -98,7 +118,8 @@ def main():
         # ---- SAG2(未配置裁判 → judge=None → run_sag2 内部自动降级纯 BM25 并记审计)
         judge = S.Judge() if judge_configured else None
         t0 = time.time()
-        sres = S.run_sag2(q["question"], qid, corpus, df, audit, judge)
+        sres = S.run_sag2(q["question"], qid, corpus, df, audit, judge,
+                          qvec=qvec_map.get(qid))
         elapsed = time.time() - t0
         # judge=None(未配置裁判)时全部按 0 计 — 原实现直接解引用 judge.calls,
         # 文档承诺的"降级冒烟"路径一跑就 AttributeError(review C6/B1)
