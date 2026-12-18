@@ -15,7 +15,14 @@
   export JUDGE_MODEL=<model>                             # 裁判模型名(可空)
   python3 sag2zh.py baseline "<问题>"      # 纯 BM25 top5(回退阶梯)
   python3 sag2zh.py search "<问题>"        # 完整 SAG2 管道(未设裁判环境变量→自动降级纯 BM25)
+
+可选向量路(tri 模式: 阶梯 + OR + TurboVec 三路 RRF, 见 README):
+  export TURBOVEC_EXT_PATH=/path/to/turbovec.duckdb_extension  # 本地构建的 turbovec 扩展
+  export EMB_BASE_URL=http://<host>:<port>/v1/embeddings       # OpenAI 兼容 embeddings 端点
+  python3 sag2zh.py embed                 # 全语料嵌入 + TurboVec 4bit 量化索引
+  SAG2ZH_RETRIEVAL=tri python3 sag2zh.py search "<问题>"
 """
+import hashlib
 import json
 import math
 import os
@@ -27,6 +34,7 @@ from datetime import datetime
 from pathlib import Path
 
 import duckdb
+import requests
 
 BASE = Path(__file__).resolve().parent
 # 本地构建的 duckdb-tantivy 扩展路径(开源环境不设默认, 必须显式 export)
@@ -47,6 +55,25 @@ JUDGE_BASE_URL = os.environ.get("JUDGE_BASE_URL", "").strip()
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "").strip()
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "").strip()
 JUDGE_URL = f"{JUDGE_BASE_URL.rstrip('/')}/chat/completions" if JUDGE_BASE_URL else ""
+
+# 向量路(tri 模式, 可选; 约定与 sagwiki 相同):
+#   TURBOVEC_EXT_PATH  本地构建的 turbovec.duckdb_extension(量化向量检索)
+#   EMB_BASE_URL       完整 embeddings 端点, 如 http://127.0.0.1:8767/v1/embeddings
+#   EMB_MODEL          端点接受的模型名(默认 bge-m3)
+#   EMB_API_KEY        端点鉴权 Bearer(默认复用 LLM_API_KEY)
+#   SAG2ZH_QUERY_VECTORS  预计算查询向量 .npy(行序=语料 questions 顺序;
+#                      eval 复现实验用, 免查询期嵌入; 需 numpy)
+TURBOVEC_EXT_PATH = os.environ.get("TURBOVEC_EXT_PATH", "").strip()
+EMB_URL = os.environ.get("EMB_BASE_URL", "").strip()
+EMB_MODEL = os.environ.get("EMB_MODEL", "bge-m3").strip()
+EMB_API_KEY = os.environ.get("EMB_API_KEY", LLM_API_KEY).strip()
+QUERY_VECTORS = os.environ.get("SAG2ZH_QUERY_VECTORS", "").strip()
+# 向量索引固定放 tantivy 索引目录内: build 整目录重建会一并作废向量,
+# tri 搜索时校验 meta(语料 sha/doc_ids)防止静默用到陈旧向量。
+TV_INDEX = INDEX_DIR / "turbovec.tv"
+TV_META = INDEX_DIR / "turbovec_meta.json"
+TV_BITS = 4            # TurboVec 4bit 量化(1,000 题实验口径, 见 README)
+VECTOR_TOP_K = 100     # 向量路参与 RRF 的候选数(与 OR 路同上限)
 # JEV prompt(本侧 A/B 对照实验选定, 见 examples/abtest_prompt_v*.py)——
 # 与 sagwiki 的语义分叉点, 刻意不统一(sag_core 头注 #2); 机制在 sag_core.Judge。
 JUDGE_SYS = ("你是证据判决器。只输出一个 0 到 1 之间的概率数字,"
@@ -176,6 +203,164 @@ def corpus_df(corpus: dict) -> dict[str, int]:
 
 def doc_by_id(corpus: dict) -> dict[int, str]:
     return {d["id"]: d["text"] for d in corpus["docs"]}
+
+
+# ---------------------------------------------------------------- 向量路 (tri)
+def _sorted_docs(corpus: dict) -> list[dict]:
+    """向量行序 = doc_id 升序(确定性; 与任意 corpus["docs"] 原始顺序无关)。"""
+    return sorted(corpus["docs"], key=lambda d: d["id"])
+
+
+def _emb_headers() -> dict:
+    return {"Authorization": f"Bearer {EMB_API_KEY}"} if EMB_API_KEY else {}
+
+
+def _embed(texts: list[str], batch: int = 64) -> list[list[float]]:
+    """OpenAI 兼容 embeddings 端点批量嵌入(与 sagwiki._embed 同约定)。"""
+    if not EMB_URL:
+        raise SystemExit(
+            "EMB_BASE_URL 未设置(tri 模式需要 embeddings 端点, "
+            "如 http://127.0.0.1:8767/v1/embeddings); "
+            "或用 SAG2ZH_QUERY_VECTORS 提供预计算查询向量(eval 复现)")
+    out = []
+    for i in range(0, len(texts), batch):
+        chunk = texts[i:i + batch]
+        r = requests.post(EMB_URL, json={"model": EMB_MODEL, "input": chunk},
+                          headers=_emb_headers(), timeout=300,
+                          proxies={"http": None, "https": None})
+        r.raise_for_status()
+        d = r.json()["data"]
+        d.sort(key=lambda x: x["index"])
+        out += [x["embedding"] for x in d]
+    return out
+
+
+def embed_query(question: str) -> list[float]:
+    return _embed([question])[0]
+
+
+def build_vectors(corpus: dict, vecs: list[list[float]] | None = None) -> dict:
+    """生成 <INDEX_DIR>/turbovec.tv + turbovec_meta.json; 原子替换, 失败保留旧产物。
+
+    vecs=None → 经 EMB_BASE_URL 嵌入全语料(行序=doc_id 升序);
+    vecs 给定 → 直接采用(如实验复现的预计算向量), 行数须等于语料段落数。
+    """
+    if not TURBOVEC_EXT_PATH:
+        raise SystemExit(
+            "TURBOVEC_EXT_PATH 未设置: 请先 export 指向本地构建的 "
+            "turbovec.duckdb_extension")
+    if not Path(TURBOVEC_EXT_PATH).exists():
+        raise SystemExit(f"TURBOVEC_EXT_PATH 不存在: {TURBOVEC_EXT_PATH}")
+    if not _looks_like_index(INDEX_DIR):
+        raise SystemExit(
+            f"{INDEX_DIR} 不是 tantivy 索引目录: 先 build 再 embed "
+            "(向量索引存放在索引目录内, build 重建会一并作废)")
+    docs = _sorted_docs(corpus)
+    if vecs is None:
+        vecs = _embed([d["text"] for d in docs])
+    if len(vecs) != len(docs):
+        raise SystemExit(
+            f"向量行数({len(vecs)})与语料段落数({len(docs)})不一致")
+    dim = len(vecs[0])
+    for i, v in enumerate(vecs):
+        if len(v) != dim:
+            raise SystemExit(f"向量维度不一致: 第 {i} 行为 {len(v)}, 首行为 {dim}")
+    tmp_tv = INDEX_DIR / "turbovec.building"
+    tmp_meta = INDEX_DIR / "turbovec_meta.building.json"
+    # 清理上次失败/中断残留的半成品(失败路径只保证不破坏旧产物)
+    tmp_tv.unlink(missing_ok=True)
+    tmp_meta.unlink(missing_ok=True)
+    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+    try:
+        con.execute(f"LOAD '{_sql_lit(TURBOVEC_EXT_PATH)}'")
+        csv = ",".join(",".join(map(str, v)) for v in vecs)
+        t0 = time.time()
+        con.execute("SELECT * FROM turboquant_build_concat(?,?,?,?)",
+                    [str(tmp_tv), dim, TV_BITS, csv])
+    except BaseException:
+        # 失败清理半成品临时索引, 保留旧 turbovec.tv(原子替换语义)
+        tmp_tv.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
+        raise
+    finally:
+        con.close()
+    meta = {
+        "n_docs": len(docs), "dim": dim, "bits": TV_BITS,
+        "doc_ids": [d["id"] for d in docs],
+        "model": EMB_MODEL if vecs is None else "(precomputed)",
+        "corpus_sha256": hashlib.sha256(CORPUS_PATH.read_bytes()).hexdigest(),
+        "created": datetime.now().isoformat(timespec="seconds"),
+    }
+    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    # 两次 os.replace 非复合原子: 撕裂态 = 新 tv + 旧 meta。同语料下 sha/doc_ids
+    # 校验仍一致(仅 created 陈旧, 语义不变); 语料已变更则 sha 失配显式报错 → 安全。
+    os.replace(tmp_tv, TV_INDEX)
+    os.replace(tmp_meta, TV_META)
+    print(f"turbovec: docs={meta['n_docs']} dim={dim} bits={TV_BITS} "
+          f"bytes={TV_INDEX.stat().st_size} "
+          f"build_ms={round((time.time()-t0)*1000,1)}")
+    return meta
+
+
+_model_warned = False
+
+
+def _warn_model_mismatch(meta: dict):
+    """查询嵌入模型与向量索引构建模型不一致时警告一次(review NOTE: 换模型
+    不重 embed 会静默劣化; 只警告不阻断 —— 模型名不同不必然语义不兼容)。"""
+    global _model_warned
+    if _model_warned:
+        return
+    built = str(meta.get("model", ""))
+    if built and built != "(precomputed)" and EMB_MODEL and EMB_MODEL != built:
+        print(f"[warn] 查询嵌入模型({EMB_MODEL})与向量索引构建模型({built})"
+              "不一致, 检索质量可能劣化; 建议换模型后重新 embed",
+              file=sys.stderr)
+        _model_warned = True
+
+
+def ensure_turbovec(con, corpus: dict) -> dict:
+    """校验向量索引与当前语料一致并把 turbovec 扩展载入 con; 返回 meta。"""
+    if not (TV_INDEX.exists() and TV_META.exists()):
+        raise SystemExit(
+            "tri 模式缺少向量索引: 先 build 再运行 python3 sag2zh.py embed")
+    meta = json.loads(TV_META.read_text(encoding="utf-8"))
+    sha = hashlib.sha256(CORPUS_PATH.read_bytes()).hexdigest()
+    cur_ids = [d["id"] for d in _sorted_docs(corpus)]
+    if meta.get("corpus_sha256") != sha or meta.get("doc_ids") != cur_ids:
+        raise SystemExit(
+            "向量索引与当前语料不一致(语料或 doc_id 已变更): 重新 build + embed")
+    if not TURBOVEC_EXT_PATH:
+        raise SystemExit(
+            "TURBOVEC_EXT_PATH 未设置: 请先 export 指向本地构建的 "
+            "turbovec.duckdb_extension")
+    con.execute(f"LOAD '{_sql_lit(TURBOVEC_EXT_PATH)}'")
+    return meta
+
+
+def vector_search(con, qvec, doc_ids, texts, audit,
+                  k: int = VECTOR_TOP_K) -> list[int]:
+    """TurboVec 量化检索 top-k; 返回按命中序的 doc_id 列表(已过滤悬空 id)。"""
+    rows = con.execute(
+        "SELECT * FROM turboquant_search(?,?,?)",
+        [str(TV_INDEX), json.dumps([float(x) for x in qvec]), k]).fetchall()
+    ids: list[int] = []
+    dangling: list[int] = []
+    for row, _score in rows:
+        if not 0 <= row < len(doc_ids):
+            dangling.append(row)
+            continue
+        did = doc_ids[row]
+        if did not in texts:
+            dangling.append(did)
+            continue
+        if did not in ids:
+            ids.append(did)
+    if dangling:
+        audit.emit("dangling", source="vector", n=len(dangling),
+                   ids=dangling[:20])
+    audit.emit("vector", k=k, hits=len(ids), ids=ids[:20])
+    return ids
 
 
 # ---------------------------------------------------------------- 回退阶梯
@@ -308,17 +493,114 @@ class Audit:
 
 
 # ---------------------------------------------------------------- 主流程
+def fuse_initial(first, other, limit):
+    """Equal-weight RRF. Keep original BM25 for downstream judge ties."""
+    scores = {}
+    bm25 = {}
+    for hits in (first, other):
+        unique = {}
+        for doc, score in hits:
+            unique.setdefault(doc, score)
+        for rank, (doc, score) in enumerate(unique.items(), 1):
+            scores[doc] = scores.get(doc, 0.0) + 1 / (60 + rank)
+            bm25.setdefault(doc, score)
+    order = sorted(scores, key=lambda doc: (-scores[doc], doc))
+    return [(doc, bm25[doc]) for doc in order[:limit]]
+
+
+def fuse_tri(first, other, vec_ids, limit):
+    """三路等权 RRF(阶梯 + OR + 向量)。
+
+    与实验口径一致: k=60, 同分按 doc_id 升序; 输出沿用原 BM25 分数做裁判
+    同分次排序 —— 阶梯命中优先, 其次 OR 分, 纯向量命中记 0.0。
+    vec_ids 为 doc_id 列表(已去重); 向量路无分数, 只有名次。
+    """
+    scores: dict[int, float] = {}
+    bm25: dict[int, float] = {}
+    for hits in (first, other):
+        unique = {}
+        for doc, score in hits:
+            unique.setdefault(doc, score)
+        for rank, (doc, score) in enumerate(unique.items(), 1):
+            scores[doc] = scores.get(doc, 0.0) + 1 / (60 + rank)
+            bm25.setdefault(doc, score)
+    for rank, doc in enumerate(dict.fromkeys(vec_ids), 1):
+        scores[doc] = scores.get(doc, 0.0) + 1 / (60 + rank)
+    order = sorted(scores, key=lambda doc: (-scores[doc], doc))
+    return [(doc, bm25.get(doc, 0.0)) for doc in order[:limit]]
+
+
+def retrieval_mode():
+    mode = os.environ.get("SAG2ZH_RETRIEVAL", "ladder").strip().lower()
+    if mode not in ("ladder", "or", "rrf", "tri"):
+        raise ValueError("SAG2ZH_RETRIEVAL must be ladder, or, rrf, or tri")
+    return mode
+
+
+def select_initial(con, question, hits, texts, audit, mode, limit,
+                   qvec=None, tv_doc_ids=None):
+    if mode == "ladder":
+        return hits
+    first = hits[:limit]
+    budget = len(first) or limit
+    query = " OR ".join(jieba_tokens(question))
+    other = con.execute(
+        "SELECT doc_id, score FROM tantivy_search_index('sag2zh', ?, top_k:=?)",
+        [query, 100]).fetchall() if query else []
+    missing = [doc for doc, _ in other if doc not in texts]
+    if missing:
+        audit.emit("dangling", n=len(missing), ids=missing[:20])
+    other = [(doc, sc) for doc, sc in other if doc in texts]
+    if mode == "tri":
+        if qvec is None:
+            raise SystemExit(
+                "tri 模式需要查询向量: run_sag2 会经 EMB_BASE_URL 在线嵌入, "
+                "或由 eval 传入 SAG2ZH_QUERY_VECTORS 预计算向量")
+        vec = vector_search(con, qvec, tv_doc_ids, texts, audit)
+        selected = fuse_tri(first, other, vec, budget)
+        audit.emit("selection", mode=mode, query=query, budget=budget,
+                   original=[d for d, _ in first], other=[d for d, _ in other],
+                   vector=vec, selected=[d for d, _ in selected])
+        return selected
+    selected = other[:budget] if mode == "or" else fuse_initial(first, other, budget)
+    audit.emit("selection", mode=mode, query=query, budget=budget,
+               original=[d for d, _ in first], other=[d for d, _ in other],
+               selected=[d for d, _ in selected])
+    return selected
+
+
 def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
-             judge: Judge | None) -> dict:
+             judge: Judge | None, qvec: list[float] | None = None) -> dict:
     texts = doc_by_id(corpus)
     n_docs = len(corpus["docs"])
+    mode = retrieval_mode()
     con = connect_db()
+    qvec_online = False
+    if mode == "tri" and qvec is None:
+        qvec = embed_query(question)
+        qvec_online = True
+    tv_doc_ids = None
+    if mode == "tri":
+        if qvec is None:
+            raise SystemExit(
+                "tri 模式需要查询向量: 经 EMB_BASE_URL 在线嵌入, "
+                "或由 eval 传入 SAG2ZH_QUERY_VECTORS 预计算向量")
+        tv_meta = ensure_turbovec(con, corpus)
+        if len(qvec) != tv_meta["dim"]:
+            raise SystemExit(
+                f"查询向量维度({len(qvec)})与向量索引维度({tv_meta['dim']})"
+                "不一致: 检查 EMB_MODEL 或预计算查询向量")
+        if qvec_online:
+            _warn_model_mismatch(tv_meta)
+        tv_doc_ids = tv_meta["doc_ids"]
     degraded = False
     # F9: 扩展信号——用户需要区分"裁判判 0/无种子"与"SAG2 实际扩展过"。
     expansion_rounds = 0
     seed_ids: list[int] = []
     new_candidates = 0
     expansion_skipped = ""
+    hits: list[tuple[int, float]] = []
+    fallback = "pure_bm25" if mode == "ladder" else mode
     try:
         hits, ladder = ladder_search(con, question, df, n_docs, audit)
         # F5: 索引可能比语料新(build 中途失败/手改 corpus)。悬空 doc_id 会让
@@ -327,6 +609,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         if dangling:
             audit.emit("dangling", n=len(dangling), ids=dangling[:20])
             hits = [(did, sc) for did, sc in hits if did in texts]
+        hits = select_initial(con, question, hits, texts, audit, mode,
+                              INITIAL_TOP_K, qvec=qvec, tv_doc_ids=tv_doc_ids)
         audit.emit("initial", n_hits=len(hits),
                    ladder=[a["level"] for a in ladder],
                    top=[{"id": h[0], "score": round(h[1], 4)} for h in hits[:10]])
@@ -339,8 +623,9 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         seen = set(pool)
 
         if judge is None or degraded:
-            final = sorted(hits[:INITIAL_TOP_K], key=lambda h: (-h[1], h[0]))[:5]
-            audit.emit("degraded", reason="judge_unavailable", mode="pure_bm25")
+            final = (sorted(hits[:INITIAL_TOP_K], key=lambda h: (-h[1], h[0]))[:5]
+                     if mode == "ladder" else hits[:5])
+            audit.emit("degraded", reason="judge_unavailable", mode=fallback)
             return {"qid": qid, "final_top5": [h[0] for h in final],
                     "initial_top10": initial_top10, "degraded": True,
                     "expansion_rounds": 0, "seed_ids": [],
@@ -459,8 +744,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                 "pool": {k: {kk: vv for kk, vv in v.items() if kk != "text"}
                          for k, v in pool.items()}}
     except JudgeDown as e:
-        audit.emit("degraded", reason=f"judge_down:{e}", mode="pure_bm25")
-        hits_fallback, _ = ladder_search(con, question, df, n_docs, audit)
+        audit.emit("degraded", reason=f"judge_down:{e}", mode=fallback)
+        hits_fallback = hits
         final = [h[0] for h in hits_fallback[:5]]
         return {"qid": qid, "final_top5": final,
                 "initial_top10": [h[0] for h in hits_fallback[:INITIAL_TOP_K]],
@@ -522,6 +807,26 @@ def main():
         print(f"index: {[(x[0], str(INDEX_DIR), *x[2:]) for x in r]} "
               f"build_ms={round((time.time()-t0)*1000,1)} df_terms={len(df)}")
         return
+    if cmd == "embed":
+        # 向量路构建: 全语料嵌入 + TurboVec 量化索引(可选 --vectors <npy> 直接
+        # 采用预计算向量, 行序=doc_id 升序; eval 实验复现用)。
+        rest = sys.argv[2:]
+        vecfile = ""
+        if rest:
+            if rest[0] != "--vectors" or len(rest) < 2:
+                raise SystemExit(f"embed 用法: {sys.argv[0]} embed [--vectors <.npy>]")
+            vecfile = rest[1]
+        vecs = None
+        if vecfile:
+            import numpy  # 仅预计算路径需要; 核心链路零 numpy 依赖
+            arr = numpy.load(vecfile)
+            if arr.ndim != 2:
+                raise SystemExit(f"{vecfile} 不是二维向量矩阵: shape={arr.shape}")
+            vecs = arr.tolist()
+        meta = build_vectors(corpus, vecs)
+        print(f"vectors: {TV_INDEX} dim={meta['dim']} "
+              f"model={meta['model']}")
+        return
     if cmd in ("baseline", "search"):
         question = sys.argv[2]
         df = json.loads(DF_PATH.read_text())
@@ -538,7 +843,7 @@ def main():
             elif JUDGE_BASE_URL and JUDGE_MODEL:
                 judge = Judge()
             else:
-                print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: search 降级为纯 BM25(无扩展)。",
+                print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: search 降级为首轮词法检索(无扩展)。",
                       file=sys.stderr)
             res = run_sag2(question, "adhoc", corpus, df, audit, judge)
         else:

@@ -29,6 +29,8 @@ REPO = Path(__file__).resolve().parent.parent
 PY = sys.executable
 EXT = os.environ.get("TANTIVY_EXT_PATH", "").strip()
 HAS_EXT = bool(EXT) and Path(EXT).exists()
+TV_EXT = os.environ.get("TURBOVEC_EXT_PATH", "").strip()
+HAS_TV = bool(TV_EXT) and Path(TV_EXT).exists()
 
 
 # ---------------------------------------------------------------- 假端点
@@ -194,6 +196,8 @@ os.environ["JUDGE_MODEL"] = "fake-judge"
 os.environ["EMB_BASE_URL"] = EMB_URL
 if HAS_EXT:
     os.environ["TANTIVY_EXT_PATH"] = EXT
+if HAS_TV:
+    os.environ["TURBOVEC_EXT_PATH"] = TV_EXT
 
 sys.path.insert(0, str(REPO))
 
@@ -271,6 +275,8 @@ def sag2zh_env(tmp_path, corpus, *, judge=True):
     }
     if HAS_EXT:
         env["TANTIVY_EXT_PATH"] = EXT
+    if HAS_TV:
+        env["TURBOVEC_EXT_PATH"] = TV_EXT
     if not judge:
         env["JUDGE_BASE_URL"] = ""
         env["JUDGE_MODEL"] = ""

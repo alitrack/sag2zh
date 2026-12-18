@@ -1,8 +1,9 @@
 # sag2zh — SAG2 式中文多跳检索 PoC
 
 **embedding-free 的中文多跳证据检索**:BM25(全文倒排)+ 大模型裁判(JEV)+
-「段落 → 扩展词 → 新段落」在线扩展循环,全程**不训练、不建向量库、不做离线 embedding**,
+「段落 → 扩展词 → 新段落」在线扩展循环,默认全程**不训练、不建向量库、不做离线 embedding**,
 裁判用你自己的任意 OpenAI 兼容端点(本地化),检索侧全自托管在 DuckDB + duckdb-tantivy 持久索引上。
+可选 `tri` 模式在此之上叠加 TurboVec 量化向量召回做三路融合(显式开启,不改默认行为,见下文)。
 
 ## 项目是什么 / 为什么
 
@@ -73,7 +74,7 @@ python3 make_corpus.py
 export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension
 python3 sag2zh.py build            # 建 index/ 持久索引 + data/df_table.json
 
-# 3) 配置裁判(可选;不配置则 search 自动降级为纯 BM25,行为=baseline)
+# 3) 配置裁判(可选;不配置则 search 使用所选首轮检索,不扩展)
 export JUDGE_BASE_URL=http://<your-openai-compatible-endpoint>/v1   # 自动拼接 /chat/completions
 export JUDGE_MODEL=<model-name>                                     # 端点接受的任意模型
 python3 examples/smoke_judge.py    # 裁判冒烟:应打印 raw='0..1' 的数字
@@ -91,7 +92,7 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `TANTIVY_EXT_PATH` | 无(必设) | 本地构建的 `tantivy.duckdb_extension` 路径 |
-| `JUDGE_BASE_URL` | 空 | OpenAI 兼容 base(如 `http://host:port/v1`);空→裁判不可用,search 降级纯 BM25 |
+| `JUDGE_BASE_URL` | 空 | OpenAI 兼容 base(如 `http://host:port/v1`);空→裁判不可用,search 返回首轮检索结果 |
 | `JUDGE_MODEL` | 空 | 裁判模型名;空→同上 |
 | `JUDGE_MAX_TOKENS` | `64` | 裁判 `max_tokens`;reasoning 模型会先吃 reasoning token,8 会返回空 content |
 | `JUDGE_EXTRA_JSON` | 空 | 透传到裁判请求体的 JSON 对象,如 `{"chat_template_kwargs":{"enable_thinking":false}}`;空 content 会按失败降级,不再静默 |
@@ -102,6 +103,12 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 | `SAG2ZH_RERANK_JUDGE` | 空 | `=1` 时用本地 cross-encoder 裁判（`SAG2ZH_RERANK_MODEL` 指向 Qwen3-Reranker 目录），无需 JUDGE_BASE_URL |
 | `SAG2ZH_INITIAL_TOP_K` | `10` | 首跳候选数；官方 SAG2 为 100，放宽可提升召回（本机 MuSiQue 1,000 题 R@5 44.55→52.80） |
 | `SAG2ZH_EXPAND_MODE` | 空 | `=entity` 时扩展词改用大写实体短语（对齐 SAG2 capitalized-names 配方；同基准 52.80→55.36） |
+| `SAG2ZH_RETRIEVAL` | `ladder` | 首轮检索模式: `ladder` / `or` / `rrf` / `tri`(见上文) |
+| `TURBOVEC_EXT_PATH` | 空 | 本地构建的 `turbovec.duckdb_extension`;仅 `tri` 需要 |
+| `EMB_BASE_URL` | 空 | 完整 embeddings 端点(如 `http://host:port/v1/embeddings`);仅 `tri` 需要 |
+| `EMB_MODEL` | `bge-m3` | 嵌入模型名 |
+| `EMB_API_KEY` | 复用 `LLM_API_KEY` | embeddings 端点 Bearer |
+| `SAG2ZH_QUERY_VECTORS` | 空 | 预计算查询向量 `.npy`(行序=语料 questions 顺序;eval 复现用,需 numpy) |
 
 `data/corpus.json` 可由 `make_corpus.py` 一键重生成;`data/df_table.json` 是
 `sag2zh.py build` 的副产物(缺失时自动从语料重算),两者都是生成物,改动语料后重跑
@@ -109,6 +116,67 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 
 其他例子:`examples/sanity_ext.py`(扩展 sanity:建索引/AND 查询/跨进程持久)、
 `examples/abtest_prompt_v1.py` / `v2.py`(裁判 prompt A/B 对照实验,选型的依据)。
+
+### 首轮候选选择
+
+`SAG2ZH_RETRIEVAL` 默认 `ladder`，沿用 L0–L4 回退。`baseline` 始终走原阶梯。
+`search` 和 `eval.py` 的 SAG2 侧可选以下模式，修改后无需重建索引。
+
+```bash
+SAG2ZH_RETRIEVAL=or python3 sag2zh.py search '供应商 合同 返利'
+SAG2ZH_RETRIEVAL=rrf python3 eval.py --quick --fresh
+```
+
+三种词法模式都先跑阶梯，以有效命中数为首轮预算，上限 10 条。阶梯无命中时允许 OR 补至 10 条。
+`or` 将 jieba 词项用显式 OR 连接，检索前 100 条，按预算取前几条。
+`rrf` 将阶梯预算内的排名和 OR 前 100 名按文档 ID 融合，每路贡献 `1 / (60 + 名次)`，名次从 1 开始，同分按 ID 升序。
+融合只决定首轮选择。后续裁判同分时仍使用 BM25，双路命中优先取阶梯分值。
+审计中的 `selection` 记录两路 ID 和最终选择。评测续跑分别使用 `runs/`、`runs/or/`、`runs/rrf/`，更换语料或裁判请加 `--fresh`。
+
+首轮预算可用 `SAG2ZH_INITIAL_TOP_K` 覆盖(默认 10;非整数会在启动时报错)。
+1,000 题实验口径为 100，见下节。
+
+### tri 模式(可选向量路: 阶梯 + OR + TurboVec)
+
+`SAG2ZH_RETRIEVAL=tri` 在 `rrf` 基础上加入第三路向量召回: 语料经
+`embed` 子命令嵌入并写入 TurboVec 4bit 量化索引(存放在索引目录内)，
+查询时嵌入问题向量,三路各取前 100 名做等权 RRF,预算与融合规则同上。
+默认 `ladder` 模式**不引入任何 embedding 依赖**,仓库主线仍是
+embedding-free;向量路是显式开启的可选项。
+
+```bash
+export TURBOVEC_EXT_PATH=/path/to/turbovec.duckdb_extension   # 本地构建的 turbovec 扩展
+export EMB_BASE_URL=http://<host>:<port>/v1/embeddings        # OpenAI 兼容 embeddings 端点
+export EMB_MODEL=bge-m3                                       # 可选, 端点接受的模型名
+python3 sag2zh.py build        # 先建 tantivy 索引(embed 产物存放在索引目录内)
+python3 sag2zh.py embed        # 全语料嵌入 + TurboVec 4bit 量化索引(原子替换)
+SAG2ZH_RETRIEVAL=tri python3 sag2zh.py search '供应商 合同 返利'
+```
+
+约束与行为:
+
+- `embed` 之后 `build` 会整目录重建,向量索引一并作废,须重新 `embed`;
+  tri 搜索时会校验 meta(语料 sha256 + doc_id 序),语料漂移显式报错,不静默用过期向量。
+- tri 查询向量来自 `EMB_BASE_URL`;评测复现可用 `SAG2ZH_QUERY_VECTORS=<.npy>`
+  提供预计算查询向量(行序 = 语料 questions 顺序),该路径需 numpy,核心链路零 numpy 依赖。
+- `embed --vectors <.npy>` 可直接采用预计算文档向量(行序 = doc_id 升序), 用于实验复现。
+- 纯向量命中的段落无 BM25 分,融合输出按 0.0 参与裁判同分次排序(与实验口径一致)。
+- 评测续跑目录为 `runs/tri/`。
+
+实验数据(1,000 道 MuSiQue Full 问题,同题同预算,`SAG2ZH_INITIAL_TOP_K=100`,
+BGE-M3 + TurboVec 4bit + Qwen3-Reranker-8B 裁判, 2026-12-17):
+
+| 首轮配置 | Recall@5 | 集齐题数 |
+|---|---:|---:|
+| 阶梯(原版) | 60.45% | 328 |
+| 阶梯 + OR (`rrf`) | 66.83% | 386 |
+| 阶梯 + OR + TurboVec (`tri`) | **70.66%** | **422** |
+
+tri 相对 rrf: +3.83 个百分点(逐题配对 Bootstrap 95% CI [+2.71, +4.99])。
+该实验语料为英文(标题+正文),参与过策略设计;中文留出集验证未做,
+数字不外推,详见实验记录。TurboVec 扩展是
+[duckdb_turbovec](https://github.com/alitrack) 的 4bit 量化向量检索。
+
 
 ## 评测结果
 
@@ -153,7 +221,7 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
    ——单候选 JEV 没有 SAG2 原版的 evidence 配对语义,无法纠正"看似冗余实则必需"的桥段。
 4. **合成语料**:100 docs / 10 题,结论是 PoC 级(循环跑通 + 方向性收益),无统计显著性;
    在真实中文基准(如 SAG-Benchmark 的数据集)上未验证。
-5. **裁判是运行时依赖**:端点挂 / 未配置 → 自动降级纯 BM25(=基线),无扩展收益,审计如实记录。
+5. **裁判是运行时依赖**:端点挂 / 未配置 → 首轮无可用判分时返回所选词法结果,审计如实记录。
    reasoning 型端点需设 `JUDGE_EXTRA_JSON='{"chat_template_kwargs":{"enable_thinking":false}}'`
    (或等价参数);否则 `max_tokens` 会被 reasoning 吃空,所有候选无有效判分 → 现在会标
    `degraded`(空 content/全 None),不再静默。
@@ -192,6 +260,11 @@ python -m pytest tests/ -q
 隔离、审计 tag 唯一性、emb 陈旧向量清理、serve token 鉴权、eval 降级冒烟/断点
 续跑。触库测试为何走子进程隔离(duckdb-tantivy 扩展同进程二次连接挂起 bug)
 见 `tests/conftest.py` 头注。
+
+tri 模式: `fuse_tri` 融合数学为纯函数测试(无扩展依赖, 始终运行); CLI/eval 的
+tri 触库测试需要额外 `export TURBOVEC_EXT_PATH=...`(未设时自动 skip),
+`tests/test_tri.py` 覆盖 build→embed→search 全链路、缺索引/缺端点/语料漂移
+报错、预计算与在线向量一致性。
 
 ## 致谢与引用
 
