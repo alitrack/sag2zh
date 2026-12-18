@@ -102,7 +102,7 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 | `SAG2ZH_DF` | `data/df_table.json` | 词 df 表路径 |
 | `SAG2ZH_RERANK_JUDGE` | 空 | `=1` 时用本地 cross-encoder 裁判（`SAG2ZH_RERANK_MODEL` 指向 Qwen3-Reranker 目录），无需 JUDGE_BASE_URL |
 | `SAG2ZH_INITIAL_TOP_K` | `10` | 首跳候选数；官方 SAG2 为 100，放宽可提升召回（本机 MuSiQue 1,000 题 R@5 44.55→52.80） |
-| `SAG2ZH_EXPAND_MODE` | 空 | `=entity` 时扩展词改用大写实体短语（对齐 SAG2 capitalized-names 配方；同基准 52.80→55.36） |
+| `SAG2ZH_EXPAND_MODE` | 空 | `=entity` 时扩展词改用大写实体短语（对齐 SAG2 capitalized-names 配方；同基准 52.80→55.36）。⚠️ entity 正则只认大写英文短语，**中文语料必须留空走默认 jieba TF-IDF 扩展**——中文 zh-wiki 留出集 597 题实测：entity 模式恒 no_terms（扩展全灭），默认模式下扩展正常触发（578/597 题满 2 轮），最终 R@5 61.78%→70.07% |
 | `SAG2ZH_RETRIEVAL` | `ladder` | 首轮检索模式: `ladder` / `or` / `rrf` / `tri`(见上文) |
 | `TURBOVEC_EXT_PATH` | 空 | 本地构建的 `turbovec.duckdb_extension`;仅 `tri` 需要 |
 | `EMB_BASE_URL` | 空 | 完整 embeddings 端点(如 `http://host:port/v1/embeddings`);仅 `tri` 需要 |
