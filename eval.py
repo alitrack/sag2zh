@@ -11,11 +11,13 @@
 - 裁判用量/降级计数(如实标注)
 
 产物: runs/<ts>/results.json + results.md
-断点续跑: 默认自动续跑 runs/ 下最近一个含 results.json 的目录(跳过已完成 qid);
+断点续跑: 默认续跑最近一次输入与配置指纹一致的评测(跳过已完成 qid);
   --fresh 强制新建目录(原实现 ts 每次重新生成, 跨进程 results.exists() 永假,
   续跑是死代码 — review 2026-12-10 B2)
 """
 import argparse
+import hashlib
+import os
 import json
 import sys
 import time
@@ -31,6 +33,28 @@ def recall5(gold, top5):
     return len(g & set(top5)) / len(g)
 
 
+def fingerprint(mode, quick):
+    settings = {k: v for k, v in os.environ.items()
+                if k.startswith(("SAG2ZH_", "JUDGE_", "EMB_")) and not k.endswith("_KEY")}
+    h = hashlib.sha256(json.dumps([mode, quick, settings, S.duckdb.__version__],
+                                  sort_keys=True).encode())
+    paths = [Path(__file__), Path(S.__file__), Path(S.__file__).with_name("sag_core.py"),
+             S.CORPUS_PATH, S.DF_PATH, S.INDEX_DIR / "meta.json", Path(S.EXT_PATH)]
+    if mode == "tri":
+        paths.extend([S.TV_META, S.TV_INDEX, Path(S.TURBOVEC_EXT_PATH)])
+        if S.QUERY_VECTORS:
+            paths.append(Path(S.QUERY_VECTORS))
+    for path in paths:
+        if not path.is_file():
+            raise SystemExit(f"缺少评测依赖文件: {path}")
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        h.update(digest.digest())
+    return h.hexdigest()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true",
@@ -44,6 +68,8 @@ def main():
     corpus = S.load_corpus()
     df = json.loads(S.DF_PATH.read_text())
     texts = S.doc_by_id(corpus)
+    if len({q["qid"] for q in corpus["questions"]}) != len(corpus["questions"]):
+        raise SystemExit("语料存在重复 qid")
     # tri 模式预计算查询向量: 行序=语料 questions 顺序(实验复现口径),
     # 免查询期嵌入; 未设置时 run_sag2 内走 EMB_BASE_URL 在线嵌入。
     qvec_map: dict[str, list[float]] = {}
@@ -56,38 +82,45 @@ def main():
                 f"SAG2ZH_QUERY_VECTORS 形状({arr.shape})与 questions 数"
                 f"({len(qs)})不一致: 行序须与语料问题顺序一致")
         qvec_map = {q["qid"]: arr[i].tolist() for i, q in enumerate(qs)}
-        # review NOTE: qid 重复致 dict 塌缩时, 缺失题会静默回退在线嵌入 —
-        # 预计算路径要求全覆盖, 缺失显式报错
-        missing = [q["qid"] for q in qs if q["qid"] not in qvec_map]
-        if missing:
-            raise SystemExit(
-                f"SAG2ZH_QUERY_VECTORS 未覆盖 qid(重复塌缩?): {missing[:5]}")
         print(f"[qvec] {S.QUERY_VECTORS} rows={arr.shape[0]} "
               f"dim={arr.shape[1]}", file=sys.stderr)
-    # 断点续跑: 找 runs/ 下最近一个含 results.json 的目录续跑; 没有则新建时间戳目录
-    if args.fresh or not runs.exists():
-        run_dir = runs / S._new_run_tag()
-    else:
-        cands = [d for d in runs.iterdir()
-                 if d.is_dir() and (d / "results.json").exists()]
-        run_dir = (max(cands, key=lambda d: d.stat().st_mtime) if cands
-                   else runs / S._new_run_tag())
+    signature = fingerprint(mode, args.quick)
+    cached = None
+    run_dir = runs / S._new_run_tag()
+    if not args.fresh and runs.exists():
+        for candidate in sorted(runs.glob("*/results.json"), key=lambda p: p.stat().st_mtime_ns,
+                                reverse=True):
+            try:
+                record = json.loads(candidate.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                print(f"[warn] 跳过无法读取的评测记录 {candidate}", file=sys.stderr)
+                continue
+            if isinstance(record, dict) and record.get("fingerprint") == signature:
+                cached = record
+                run_dir = candidate.parent
+                break
     run_dir.mkdir(parents=True, exist_ok=True)
     results = run_dir / "results.json"
     print(f"[run] {run_dir}{'(续跑)' if results.exists() else ''}",
           file=sys.stderr)
 
+    def save(payload):
+        tmp = results.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dict(payload, fingerprint=signature), ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        os.replace(tmp, results)
+
     done = {}
-    if results.exists():  # 断点续跑
-        done = {r["qid"]: r for r in json.loads(
-            results.read_text())["per_question"]}
+    if cached is not None:  # 断点续跑
+        done = {r["qid"]: r for r in cached["per_question"]}
 
     total_judge_calls = 0
     total_judge_errors = 0
     latencies = []
 
-    judge_configured = bool(S.JUDGE_BASE_URL and S.JUDGE_MODEL)
-    if not judge_configured:
+    judge = S.make_judge()
+    backend = type(judge).__name__ if judge else "disabled"
+    if not judge:
         print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: SAG2 侧全部降级首轮词法检索(无扩展)。",
               file=sys.stderr)
     questions = corpus["questions"]
@@ -116,7 +149,9 @@ def main():
         b_top5 = [h[0] for h in bhits[:5]]
 
         # ---- SAG2(未配置裁判 → judge=None → run_sag2 内部自动降级纯 BM25 并记审计)
-        judge = S.Judge() if judge_configured else None
+        if judge:
+            judge.calls = judge.errors = 0
+            judge.latencies.clear()
         t0 = time.time()
         sres = S.run_sag2(q["question"], qid, corpus, df, audit, judge,
                           qvec=qvec_map.get(qid))
@@ -164,16 +199,13 @@ def main():
         rec["second_hop_pairs"] = pairs
         done[qid] = rec
 
-        with open(results, "w", encoding="utf-8") as f:
-            json.dump({"as_of": datetime.now().isoformat(),
-                       "per_question": list(done.values())},
-                      f, ensure_ascii=False, indent=1)
+        save({"as_of": datetime.now().isoformat(), "per_question": list(done.values())})
         print(f"[{qid}] rec base={rec['recall5_baseline']:.2f} "
               f"sag2={rec['recall5_sag2']:.2f} calls={j_calls} "
               f"degraded={rec['sag2_degraded']} {rec['elapsed_s']}s", flush=True)
 
     # ---------------- 汇总
-    ps = list(done.values())
+    ps = [done[q["qid"]] for q in questions]
     n = len(ps)
     if n == 0:
         print("[warn] 没有可评问题(语料 questions 为空或 --quick 未命中 C1)",
@@ -224,6 +256,7 @@ def main():
                 sag2_hop2_hit / sag2_hop2_tot, 4) if sag2_hop2_tot else None,
         },
         "judge": {
+            "backend": backend,
             "calls": total_judge_calls, "errors": total_judge_errors,
             "avg_latency_s": round(sum(latencies) / max(1, len(latencies)), 3),
             "degraded_questions": [p["qid"] for p in ps if p["sag2_degraded"]],
@@ -232,9 +265,7 @@ def main():
         },
         "run_dir": str(run_dir),
     }
-    with open(results, "w", encoding="utf-8") as f:
-        json.dump({"summary": summary, "per_question": ps},
-                  f, ensure_ascii=False, indent=1)
+    save({"summary": summary, "per_question": ps})
 
     # results.md
     lines = ["# 评测结果(SAG2 PoC vs 纯 BM25)", "",

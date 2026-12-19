@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -85,7 +86,7 @@ from sag_core import (  # noqa: E402
     DF_CAP_RATIO, EXPAND_MAX_TERMS,
     STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
     build_query_terms, interleave_new, frontier_ids as pick_frontier,
-    score_pool, load_index_safely, query_token_string,
+    score_pool, load_index_safely, query_token_string, ordered_embeddings,
 )
 from sag_core import Judge as _CoreJudge  # noqa: E402
 
@@ -127,24 +128,45 @@ def _sql_lit(s) -> str:
     return str(s).replace("'", "''")
 
 
+OWNER = ".sag2zh-owner"
+INDEX_FILE = re.compile(
+    r"[0-9a-f]{32}\.(?:fast|fieldnorm|idx|pos|store|term)|\.tmp[\w-]{6}"
+)
+
+
 def _looks_like_index(p: Path) -> bool:
-    """只把带 tantivy/sag2zh 元文件的目录认作索引目录。"""
-    return p.is_dir() and any((p / m).exists()
-                              for m in ("_tantivy_meta.json", "__tantivy_meta.json",
-                                        "meta.json"))
+    allowed = {OWNER, "meta.json", ".managed.json", "_tantivy_meta.json", "__tantivy_meta.json",
+               ".tantivy-meta.lock", ".tantivy-writer.lock", "turbovec.tv", "turbovec_meta.json",
+               "turbovec.building", "turbovec_meta.building.json"}
+    try:
+        return (not p.is_symlink() and (p / OWNER).read_text() == "sag2zh-v1"
+                and (p / "meta.json").is_file() and (p / ".managed.json").is_file()
+                and all(f.is_file() and not f.is_symlink()
+                        and (f.name in allowed or INDEX_FILE.fullmatch(f.name)) for f in p.iterdir()))
+    except (OSError, ValueError):
+        return False
 
 
 def _safe_rmtree(p: Path):
-    """删除索引目录前的守卫: 不存在→no-op; 空目录或索引目录→删;
-    其他目录(误设 SAG2ZH_INDEX_DIR)一律拒绝, 防止 rmtree 任意路径。"""
-    if not p.exists():
-        return
-    if not p.is_dir():
-        raise SystemExit(f"拒绝删除 {p}: 不是目录")
-    if any(p.iterdir()) and not _looks_like_index(p):
-        raise SystemExit(f"拒绝删除 {p}: 看起来不是 sag2zh 索引目录"
-                         "(缺 _tantivy_meta.json/meta.json)")
+    if not _looks_like_index(p):
+        raise SystemExit(f"拒绝删除非本项目索引或含未知文件的目录: {p}")
     shutil.rmtree(p)
+
+
+def _publish_index(tmp_index: Path):
+    backup = None
+    if INDEX_DIR.exists() and any(INDEX_DIR.iterdir()):
+        # 保留旧目录直至新目录就位。回滚失败时备份也不随 staging 清理。
+        backup = Path(tempfile.mkdtemp(dir=INDEX_DIR.parent, prefix=".sag2zh-old-"))
+        os.replace(INDEX_DIR, backup)
+    try:
+        os.replace(tmp_index, INDEX_DIR)
+    except BaseException:
+        if backup is not None:
+            os.replace(backup, INDEX_DIR)
+        raise
+    if backup is not None:
+        _safe_rmtree(backup)
 
 
 def load_corpus() -> dict:
@@ -230,8 +252,7 @@ def _embed(texts: list[str], batch: int = 64) -> list[list[float]]:
                           proxies={"http": None, "https": None})
         r.raise_for_status()
         d = r.json()["data"]
-        d.sort(key=lambda x: x["index"])
-        out += [x["embedding"] for x in d]
+        out.extend(ordered_embeddings(d, len(chunk)))
     return out
 
 
@@ -256,6 +277,7 @@ def build_vectors(corpus: dict, vecs: list[list[float]] | None = None) -> dict:
             f"{INDEX_DIR} 不是 tantivy 索引目录: 先 build 再 embed "
             "(向量索引存放在索引目录内, build 重建会一并作废)")
     docs = _sorted_docs(corpus)
+    model = EMB_MODEL if vecs is None else "(precomputed)"
     if vecs is None:
         vecs = _embed([d["text"] for d in docs])
     if len(vecs) != len(docs):
@@ -287,7 +309,7 @@ def build_vectors(corpus: dict, vecs: list[list[float]] | None = None) -> dict:
     meta = {
         "n_docs": len(docs), "dim": dim, "bits": TV_BITS,
         "doc_ids": [d["id"] for d in docs],
-        "model": EMB_MODEL if vecs is None else "(precomputed)",
+        "model": model,
         "corpus_sha256": hashlib.sha256(CORPUS_PATH.read_bytes()).hexdigest(),
         "created": datetime.now().isoformat(timespec="seconds"),
     }
@@ -466,7 +488,7 @@ def _build_user(question: str, passage: str, context: str) -> str:
 
 
 class Judge(_CoreJudge):
-    """薄壳: 绑定本侧端点配置 + prompt; 机制(重试/解析/clamp/计数锁/JudgeDown)
+    """薄壳: 绑定本侧端点配置 + prompt; 机制(重试/解析/范围校验/计数锁/JudgeDown)
     在 sag_core.Judge(review P2-10)。"""
 
     def __init__(self):
@@ -757,6 +779,18 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
 
 
 # ---------------------------------------------------------------- CLI
+def make_judge():
+    if os.environ.get("SAG2ZH_LISTWISE_JUDGE") == "1":
+        if not (JUDGE_BASE_URL and JUDGE_MODEL):
+            raise SystemExit("listwise 需要 JUDGE_BASE_URL 和 JUDGE_MODEL")
+        return ListwiseJudge()
+    if os.environ.get("SAG2ZH_RERANK_JUDGE") == "1":
+        if not os.environ.get("SAG2ZH_RERANK_MODEL", "").strip():
+            raise SystemExit("请指定 SAG2ZH_RERANK_MODEL")
+        return RerankJudge()
+    return Judge() if JUDGE_BASE_URL and JUDGE_MODEL else None
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -767,7 +801,7 @@ def main():
         # F5: 先校验配置/目标目录, 再建索引。旧实现先 rmtree(INDEX_DIR) 再 LOAD,
         # 未设 EXT_PATH 时会先删掉旧索引再抛原始 traceback。现改为:
         #   1) 校验 EXT_PATH 与索引目录(拒绝 / 与当前目录);
-        #   2) 在 <index>.building 临时目录建新索引;
+        #   2) 在独占临时目录建新索引;
         #   3) 成功后才替换旧索引; 失败保留旧索引。
         if not EXT_PATH:
             raise SystemExit(
@@ -776,33 +810,32 @@ def main():
                 "export TANTIVY_EXT_PATH=/path/to/tantivy.duckdb_extension)")
         if INDEX_DIR.resolve() in (Path("/"), Path.cwd().resolve()):
             raise SystemExit(f"拒绝把 {INDEX_DIR} 作为索引目录(根目录/当前目录)")
-        tmp_index = INDEX_DIR.with_name(INDEX_DIR.name + ".building")
-        for p in (INDEX_DIR, tmp_index):
-            if p.exists() and p.is_dir() and any(p.iterdir()) and not _looks_like_index(p):
-                raise SystemExit(f"拒绝使用 {p}: 看起来不是 sag2zh 索引目录"
-                                 "(缺 _tantivy_meta.json/meta.json)")
-        _safe_rmtree(tmp_index)
+        if INDEX_DIR.is_symlink() or (INDEX_DIR.exists() and (
+                not INDEX_DIR.is_dir() or (any(INDEX_DIR.iterdir()) and not _looks_like_index(INDEX_DIR)))):
+            raise SystemExit(f"拒绝覆盖未知目录 {INDEX_DIR}，请备份后选择空目录")
         # 无条件重算 df: 索引是全量重建的, 复用旧 df 会让 L2/L3 选词与
         # 扩展词过滤同新语料错位(review IR#6; 100 docs 成本可忽略)
         df = corpus_df(corpus)
-        con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-        try:
-            con.execute(f"LOAD '{_sql_lit(EXT_PATH)}'")
-            con.execute("CREATE TABLE docs(doc_id INTEGER, body VARCHAR)")
-            con.executemany("INSERT INTO docs VALUES (?,?)",
-                            [(d["id"], d["text"]) for d in corpus["docs"]])
-            t0 = time.time()
-            r = con.execute(
-                "SELECT * FROM tantivy_create_index('sag2zh','docs',"
-                " id_column:='doc_id', text_column:='body', language:='chinese',"
-                f" path:='{_sql_lit(tmp_index)}')").fetchall()
-        except BaseException:
-            con.close()
-            shutil.rmtree(tmp_index, ignore_errors=True)
-            raise
-        con.close()
-        _safe_rmtree(INDEX_DIR)
-        os.replace(tmp_index, INDEX_DIR)
+        INDEX_DIR.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=INDEX_DIR.parent, prefix=".sag2zh-") as staging:
+            tmp_index = Path(staging) / "new"
+            con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+            try:
+                con.execute(f"LOAD '{_sql_lit(EXT_PATH)}'")
+                con.execute("CREATE TABLE docs(doc_id INTEGER, body VARCHAR)")
+                con.executemany("INSERT INTO docs VALUES (?,?)",
+                                [(d["id"], d["text"]) for d in corpus["docs"]])
+                t0 = time.time()
+                r = con.execute(
+                    "SELECT * FROM tantivy_create_index('sag2zh','docs',"
+                    " id_column:='doc_id', text_column:='body', language:='chinese',"
+                    f" path:='{_sql_lit(tmp_index)}')").fetchall()
+            finally:
+                con.close()
+            (tmp_index / OWNER).write_text("sag2zh-v1")
+            if not (tmp_index / "meta.json").is_file():
+                raise SystemExit("新索引未通过文件检查")
+            _publish_index(tmp_index)
         DF_PATH.write_text(json.dumps(df, ensure_ascii=False, indent=0))
         print(f"index: {[(x[0], str(INDEX_DIR), *x[2:]) for x in r]} "
               f"build_ms={round((time.time()-t0)*1000,1)} df_terms={len(df)}")
@@ -836,13 +869,8 @@ def main():
                       {"mode": cmd, "question": question})
         judge = None
         if cmd == "search":
-            if os.environ.get("SAG2ZH_LISTWISE_JUDGE") == "1":
-                judge = ListwiseJudge()
-            elif os.environ.get("SAG2ZH_RERANK_JUDGE") == "1":
-                judge = RerankJudge()
-            elif JUDGE_BASE_URL and JUDGE_MODEL:
-                judge = Judge()
-            else:
+            judge = make_judge()
+            if judge is None:
                 print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: search 降级为首轮词法检索(无扩展)。",
                       file=sys.stderr)
             res = run_sag2(question, "adhoc", corpus, df, audit, judge)
@@ -903,15 +931,21 @@ class RerankJudge(Judge):
     def __init__(self):
         super().__init__()
         import threading
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        try:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+        except ImportError as exc:
+            raise SystemExit(f"Reranker 需要 torch 和 transformers: {exc}") from exc
+        self.device = ("cuda" if torch.cuda.is_available() else
+                       "mps" if torch.backends.mps.is_available() else "cpu")
         path = os.environ["SAG2ZH_RERANK_MODEL"]
         self._torch = torch
         self._lock = threading.Lock()
         self._tok = AutoTokenizer.from_pretrained(path, local_files_only=True, padding_side="left")
+        bf16 = self.device == "cuda" and torch.cuda.is_bf16_supported()
         self._model = (AutoModelForCausalLM.from_pretrained(
-            path, local_files_only=True, dtype=torch.bfloat16,
-            attn_implementation="sdpa").to("mps").eval())
+            path, local_files_only=True, dtype=torch.bfloat16 if bf16 else torch.float32,
+            attn_implementation="sdpa").to(self.device).eval())
         self._prefix = self._tok.encode(QWEN_PREFIX, add_special_tokens=False)
         self._suffix = self._tok.encode(QWEN_SUFFIX, add_special_tokens=False)
         self._no = self._tok.convert_tokens_to_ids("no")
@@ -930,7 +964,7 @@ class RerankJudge(Judge):
 
     def score(self, question, passage, context=""):
         import time
-        t = self._torch.tensor([self._ids(self._query(question, context), passage)]).to("mps")
+        t = self._torch.tensor([self._ids(self._query(question, context), passage)]).to(self.device)
         t0 = time.time()
         with self._lock:
             with self._torch.inference_mode():
@@ -954,8 +988,8 @@ class RerankJudge(Judge):
             pad = self._tok.pad({"input_ids": chunk}, padding=True, return_tensors="pt")
             with self._lock:
                 t0 = time.time()
-                input_ids = pad["input_ids"].to("mps")
-                mask = pad["attention_mask"].to("mps")
+                input_ids = pad["input_ids"].to(self.device)
+                mask = pad["attention_mask"].to(self.device)
                 with self._torch.inference_mode():
                     logits = self._model(input_ids, attention_mask=mask,
                                          use_cache=False, logits_to_keep=1).logits[:, -1, :]

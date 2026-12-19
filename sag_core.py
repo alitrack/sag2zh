@@ -11,7 +11,7 @@ traceback)。本模块把**算法层**收敛到单一实现; 两个 CLI 做薄�
 - 常量: INITIAL_TOP_K / EXPAND_MAX_TERMS / EXPAND_MAX_NEW / EXPAND_ROUNDS /
   SEED_K / CONTEXT_K / JUDGE_WORKERS / DF_CAP_RATIO / PREFIX_VARIANT / JUDGE_TIMEOUT
 - STOP 停用词表、jieba_tokens 分词
-- Judge: 重试/解析/clamp/计数器锁(C7)/解析失败→None(B3)/网络挂→JudgeDown 机制;
+- Judge: 重试/解析/范围校验/计数器锁(C7)/解析失败→None(B3)/网络挂→JudgeDown 机制;
   **prompt(sys + user 模板)由两侧子类绑定**——语义分叉点, 刻意不统一(见下)
 - expansion_terms(TF·IDF×seed_jev 加权, df 上限过滤)
 - build_query_terms(省市区县州后缀剥离 + PREFIX_VARIANT 前缀变体)
@@ -188,9 +188,10 @@ class Judge:
                     # 返回 None 会让 score_pool 判"全 None"并降级, 不伪装成 0 分。
                     last_err = f"empty_content(finish={finish})"
                 else:
-                    m = re.search(r"0*(\d+(?:\.\d+)?|\.\d+)", raw.strip())
-                    if m:
-                        return min(max(float(m.group(1)), 0.0), 1.0), raw, None
+                    if re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", raw.strip()):
+                        value = float(raw)
+                        if 0 <= value <= 1:
+                            return value, raw, None
                     last_err = (f"truncated(finish={finish}):unparseable:{raw!r}"
                                 if finish == "length" else f"unparseable:{raw!r}")
             except Exception as e:  # noqa: BLE001
@@ -259,8 +260,19 @@ def search_term(con, index_name: str, term: str, top_k: int = 10):
         return con.execute(
             f"SELECT doc_id, score FROM tantivy_search_index('{index_name}', ?, "
             f"top_k:=?)", [term, top_k]).fetchall()
-    except Exception:
-        return []
+    except Exception as exc:
+        if "syntax error" in str(exc).lower() and "query" in str(exc).lower():
+            return []
+        raise
+
+
+def ordered_embeddings(data, count):
+    if (not isinstance(data, list) or len(data) != count
+            or not all(isinstance(row, dict) and type(row.get("index")) is int
+                       and "embedding" in row for row in data)
+            or {row["index"] for row in data} != set(range(count))):
+        raise ValueError("embeddings 响应 index 必须完整且唯一")
+    return [row["embedding"] for row in sorted(data, key=lambda row: row["index"])]
 
 
 def load_index_safely(con, index_name: str, index_path):

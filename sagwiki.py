@@ -83,7 +83,7 @@ from sag_core import (  # noqa: E402
     INITIAL_TOP_K, EXPAND_MAX_NEW, EXPAND_ROUNDS, SEED_K,
     STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
     build_query_terms, interleave_new, frontier_ids as pick_frontier,
-    score_pool, load_index_safely, query_token_string,
+    score_pool, load_index_safely, query_token_string, ordered_embeddings,
 )
 from sag_core import Judge as _CoreJudge  # noqa: E402
 
@@ -260,6 +260,7 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
     # 脏标记(review #12): build 跨 DB/tantivy 索引目录/manifest 三个存储, 无法跨存储
     # 事务。先写标记, 全部成功才删除; 中途崩溃标记残留 → 检索/serve 入口告警
     # (ensure_index_loaded), 半状态不再静默。重跑 build 自动覆盖+清除。
+    interrupted = P["building"].exists()
     P["building"].write_text(json.dumps(
         {"started_at": datetime.now().isoformat(timespec="seconds"),
          "pid": os.getpid(), "src": str(src)}, ensure_ascii=False))
@@ -282,6 +283,8 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
             print(f"[warn] manifest.json 损坏, 按空清单处理(全量重建): {e}",
                   file=sys.stderr)
     old = manifest.get("files", {})
+    if interrupted or not P["db"].exists() or not isinstance(old, dict):
+        old = {}
     added = sorted(set(new_hashes) - set(old))
     changed = sorted(k for k in set(new_hashes) & set(old) if old[k] != new_hashes[k])
     removed = sorted(set(old) - set(new_hashes))
@@ -297,6 +300,12 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
                     "\"offset\" INTEGER, \"length\" INTEGER, body VARCHAR)")
         con.execute("CREATE TABLE IF NOT EXISTS terms(term VARCHAR PRIMARY KEY, df INTEGER)")
         con.execute("CREATE TABLE IF NOT EXISTS meta(key VARCHAR PRIMARY KEY, value VARCHAR)")
+        # 清单损坏或上次在 COMMIT 后中断时，以库中实际路径为准。
+        existing = {row[0] for row in con.execute("SELECT DISTINCT path FROM chunks").fetchall()}
+        removed = sorted((set(removed) | existing) - new_hashes.keys())
+        if added or changed or removed or not con.execute(
+                "SELECT 1 FROM meta WHERE key='revision'").fetchone():
+            con.execute("INSERT OR REPLACE INTO meta VALUES ('revision', uuid()::VARCHAR)")
         # 幂等: 本次要重建的(added/changed)与已删除(removed)的文件, 先清掉旧块
         # (避免上次 build 中途失败留下的部分数据 → 重复块)
         for g in removed + added + changed:
@@ -537,7 +546,7 @@ def _build_user(question: str, passage: str, context: str) -> str:
 
 
 class Judge(_CoreJudge):
-    """薄壳: 绑定本侧端点 + prompt; 机制(重试/解析/clamp/计数锁/JudgeDown)
+    """薄壳: 绑定本侧端点 + prompt; 机制(重试/解析/范围校验/计数锁/JudgeDown)
     在 sag_core.Judge(review P2-10)。行为差异仅一处: 网络挂(2 次重试后)现抛
     JudgeDown 而非裸异常——调用侧 except Exception 同样捕获, 隔离/降级语义不变,
     仅审计 err 字符串前缀变化。"""
@@ -765,8 +774,17 @@ def _embed(texts, url=None, model=None) -> list[list[float]]:
                       timeout=300, proxies={"http": None, "https": None})
     r.raise_for_status()
     d = r.json()["data"]
-    d.sort(key=lambda x: x["index"])
-    return [x["embedding"] for x in d]
+    try:
+        return ordered_embeddings(d, len(texts))
+    except ValueError as exc:
+        raise KBError(str(exc)) from exc
+
+
+def _revision(con):
+    row = con.execute("SELECT value FROM meta WHERE key='revision'").fetchone()
+    if not row:
+        raise KBError("旧知识库请先重新 build 然后 emb")
+    return row[0]
 
 
 def build_emb(kb_dir: str, url: str | None = None, batch: int = 64) -> dict:
@@ -777,34 +795,43 @@ def build_emb(kb_dir: str, url: str | None = None, batch: int = 64) -> dict:
     emb_db = P["kb"] / "emb.duckdb"
     src = _connect_db(P["db"], read_only=True,
                       config={"allow_unsigned_extensions": "true"})
-    rows = src.execute("SELECT chunk_id, body FROM chunks ORDER BY chunk_id").fetchall()
-    src.close()
-    dst = _connect_db(emb_db)
-    dst.execute("CREATE TABLE IF NOT EXISTS emb(chunk_id INTEGER PRIMARY KEY, vector FLOAT[1024])")
-    done = {r[0] for r in dst.execute("SELECT chunk_id FROM emb").fetchall()}
-    # 清理陈旧向量(review #8): 增量 build 删块后, 死 chunk_id 残留在 emb 表会占据
-    # hybrid top-k 名额, 召回静默下降且无日志。
-    valid_ids = {cid for cid, _ in rows}
-    stale = sorted(done - valid_ids)
-    for i in range(0, len(stale), 500):
-        b = stale[i:i+500]
-        dst.execute(f"DELETE FROM emb WHERE chunk_id IN ({','.join('?' * len(b))})", b)
-    pending = [(cid, body) for cid, body in rows if cid not in done]
-    t0 = time.time()
-    n_new = 0
-    for i in range(0, len(pending), batch):
-        b = pending[i:i+batch]
-        vecs = _embed([x[1][:8000] for x in b], url=url)
-        dst.executemany("INSERT OR REPLACE INTO emb VALUES (?, ?)", [(x[0], v) for x, v in zip(b, vecs)])
-        n_new += len(b)
-        if (i // batch) % 8 == 0:
-            el = time.time() - t0
-            rate = n_new / el if el else 0
-            print(f"  emb {n_new}/{len(pending)} rate={rate:.1f}/s "
-                  f"eta={(len(pending)-n_new)/rate/60 if rate else 0:.0f}min",
-                  file=sys.stderr, flush=True)
-    dst.execute("CHECKPOINT")
-    dst.close()
+    with src:
+        revision = _revision(src)
+        rows = src.execute("SELECT chunk_id, body, sha256(body) FROM chunks ORDER BY chunk_id").fetchall()
+    if batch <= 0:
+        raise KBError("emb batch 必须大于零")
+    with _connect_db(emb_db) as dst:
+        dst.execute("CREATE TABLE IF NOT EXISTS emb(chunk_id INTEGER PRIMARY KEY, vector FLOAT[1024])")
+        dst.execute("ALTER TABLE emb ADD COLUMN IF NOT EXISTS digest VARCHAR")
+        dst.execute("ALTER TABLE emb ADD COLUMN IF NOT EXISTS model VARCHAR")
+        dst.execute("CREATE TABLE IF NOT EXISTS snapshot(revision VARCHAR, model VARCHAR)")
+        dst.execute("DELETE FROM snapshot")
+        done = {cid: (digest, model) for cid, digest, model in
+                dst.execute("SELECT chunk_id, digest, model FROM emb").fetchall()}
+        # 清理陈旧向量(review #8): 增量 build 删块后, 死 chunk_id 残留在 emb 表会占据
+        # hybrid top-k 名额, 召回静默下降且无日志。
+        valid_ids = {cid for cid, _, _ in rows}
+        stale = sorted(done.keys() - valid_ids)
+        for i in range(0, len(stale), 500):
+            b = stale[i:i+500]
+            dst.execute(f"DELETE FROM emb WHERE chunk_id IN ({','.join('?' * len(b))})", b)
+        pending = [row for row in rows if done.get(row[0]) != (row[2], EMB_MODEL)]
+        t0 = time.time()
+        n_new = 0
+        for i in range(0, len(pending), batch):
+            b = pending[i:i+batch]
+            vecs = _embed([x[1][:8000] for x in b], url=url)
+            dst.executemany("INSERT OR REPLACE INTO emb(chunk_id, vector, digest, model) VALUES (?, ?, ?, ?)",
+                            [(x[0], v, x[2], EMB_MODEL) for x, v in zip(b, vecs, strict=True)])
+            n_new += len(b)
+            if (i // batch) % 8 == 0:
+                el = time.time() - t0
+                rate = n_new / el if el else 0
+                print(f"  emb {n_new}/{len(pending)} rate={rate:.1f}/s "
+                      f"eta={(len(pending)-n_new)/rate/60 if rate else 0:.0f}min",
+                      file=sys.stderr, flush=True)
+        dst.execute("INSERT INTO snapshot VALUES (?, ?)", [revision, EMB_MODEL])
+        dst.execute("CHECKPOINT")
     return {"embedded_new": n_new, "stale_removed": len(stale),
             "total": len(rows), "db": str(emb_db)}
 
@@ -843,14 +870,17 @@ def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None,
     try:
         recs = fast_search(kb_dir, query, k * 2, con=con)
         bm25_ranks = {r["doc_id"]: i + 1 for i, r in enumerate(recs["results"][:k * 2])}
-        qv = _embed([query])[0]
-        dim = len(qv)
-        qlit = "[" + ",".join(repr(float(x)) for x in qv) + "]"
-        econ = _connect_db(emb_db, read_only=True)
-        vec_rows = econ.execute(
-            f"SELECT chunk_id, array_distance(vector, {qlit}::FLOAT[{dim}]) d "
-            f"FROM emb ORDER BY d LIMIT {k}").fetchall()
-        econ.close()
+        with _connect_db(emb_db, read_only=True) as econ:
+            if (not econ.execute("SELECT 1 FROM duckdb_tables() WHERE table_name='snapshot'").fetchone()
+                    or econ.execute("SELECT revision, model FROM snapshot").fetchall()
+                    != [(_revision(con), EMB_MODEL)]):
+                raise KBError("向量库与正文或模型不匹配，请重新运行 emb")
+            qv = _embed([query])[0]
+            dim = len(qv)
+            qlit = "[" + ",".join(repr(float(x)) for x in qv) + "]"
+            vec_rows = econ.execute(
+                f"SELECT chunk_id, array_distance(vector, {qlit}::FLOAT[{dim}]) d "
+                f"FROM emb ORDER BY d LIMIT {k}").fetchall()
         rrf: dict[int, float] = {}
         for did, rk in bm25_ranks.items():
             rrf[did] = rrf.get(did, 0.0) + 1.0 / (60 + rk)
@@ -894,15 +924,20 @@ def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
     for i, r in enumerate(recs["results"], 1):
         blocks.append(f"[{i}] ({r['path']}@{r['offset']})\n{r['text'][:1500]}")
     user = "证据段:\n\n" + "\n\n".join(blocks) + f"\n\n问题:{question}\n\n请回答(引用标注 [n])。"
-    r = requests.post(ASK_URL,
-                      json={"model": ASK_MODEL,
-                            "messages": [{"role": "system", "content": ASK_SYS_STRICT if strict else ASK_SYS},
-                                         {"role": "user", "content": user}],
-                            "temperature": 0.2, "max_tokens": 1200},
-                      headers=_llm_headers(),
-                      timeout=180, proxies={"http": None, "https": None})
-    r.raise_for_status()
-    ans = (r.json().get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    try:
+        r = requests.post(ASK_URL,
+                          json={"model": ASK_MODEL,
+                                "messages": [{"role": "system", "content": ASK_SYS_STRICT if strict else ASK_SYS},
+                                             {"role": "user", "content": user}],
+                                "temperature": 0.2, "max_tokens": 1200},
+                          headers=_llm_headers(),
+                          timeout=180, proxies={"http": None, "https": None})
+        r.raise_for_status()
+        ans = r.json()["choices"][0]["message"]["content"]
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
+        raise KBError(f"作答请求失败或响应无效: {type(exc).__name__}") from exc
+    if not isinstance(ans, str) or not ans.strip():
+        raise KBError("作答端点返回空答案")
     return {"question": question, "answer": ans.strip(),
             "citations": [{"n": i, "path": x["path"], "offset": x["offset"],
                            "doc_id": x["doc_id"]}

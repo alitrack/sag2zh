@@ -59,6 +59,16 @@ eval.py [--quick]
   → runs/<ts>/results.{json,md}(断点续跑)
 ```
 
+## 兼容性与升级
+
+- `requirements-test.txt` 固定 Linux x86_64、CPython 3.14 的测试依赖。用独立环境运行 `python -m pip install -r requirements-test.txt`。本地 Reranker 另需与平台匹配的 `torch`、`transformers` 和本地模型，设备优先级为 CUDA、MPS、CPU。评测和搜索共用裁判选择逻辑，优先 listwise，其次本地 Reranker，再次普通远程裁判。
+- DuckDB 2.0.1 的本地测试扩展分别为 Tantivy v0.3.0 和 TurboVec v0.3.3。请使用与 DuckDB 和平台匹配的可信二进制。复现实验时核对 `sha256sum`，测试所用文件摘要如下。
+  - Tantivy `c4337b07bafc36f7ba3ea52500313978be58e8aa3ddc9070560d262fa3135aa3`
+  - TurboVec `c5ecb1536790523ad80261e45a2116255f90237fb50e119b2f1d11495833eae5`
+- 旧索引缺少 `.sag2zh-owner`。升级时将 `SAG2ZH_INDEX_DIR` 指向新空目录并运行 `build`，tri 模式再运行 `embed`。请保留原目录，验证后再自行归档。索引目录仅供本程序使用，避免并发构建。
+- `sagwiki` 旧库先执行 `build`，使用混合检索时再执行 `emb`。正文变动后需重新运行 `emb`，未变的块可复用向量。更换模型时请同步修改 `EMB_MODEL`，同名替换权重时应先移走旧向量库。
+- `eval.py` 按题集、语料、DF、索引元数据、扩展文件、代码与配置的摘要续跑。`--quick` 与全量结果分开保存。远程服务或本地模型路径不变而权重变化时，使用 `--fresh`。
+
 ## 快速开始
 
 依赖:Python ≥ 3.10,`pip install duckdb jieba requests`;一个本地构建好的
