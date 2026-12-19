@@ -40,7 +40,7 @@ def fingerprint(mode, quick):
                                   sort_keys=True).encode())
     paths = [Path(__file__), Path(S.__file__), Path(S.__file__).with_name("sag_core.py"),
              S.CORPUS_PATH, S.DF_PATH, S.INDEX_DIR / "meta.json", Path(S.EXT_PATH)]
-    if mode == "tri":
+    if mode in ("tri", "subquery"):
         paths.extend([S.TV_META, S.TV_INDEX, Path(S.TURBOVEC_EXT_PATH)])
         if S.QUERY_VECTORS:
             paths.append(Path(S.QUERY_VECTORS))
@@ -73,7 +73,7 @@ def main():
     # tri 模式预计算查询向量: 行序=语料 questions 顺序(实验复现口径),
     # 免查询期嵌入; 未设置时 run_sag2 内走 EMB_BASE_URL 在线嵌入。
     qvec_map: dict[str, list[float]] = {}
-    if mode == "tri" and S.QUERY_VECTORS:
+    if mode in ("tri", "subquery") and S.QUERY_VECTORS:
         import numpy  # 仅预计算复现路径需要
         arr = numpy.load(S.QUERY_VECTORS)
         qs = corpus["questions"]
@@ -121,7 +121,7 @@ def main():
     judge = S.make_judge()
     backend = type(judge).__name__ if judge else "disabled"
     if not judge:
-        print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: SAG2 侧全部降级首轮词法检索(无扩展)。",
+        print("[warn] JUDGE_BASE_URL/JUDGE_MODEL 未设置: SAG2 侧全部降级首轮检索(无扩展)。",
               file=sys.stderr)
     questions = corpus["questions"]
     if args.quick:
@@ -181,6 +181,7 @@ def main():
             "sag2_initial_top10": sres["initial_top10"],
             "sag2_degraded": sres["degraded"],
             "expansion_rounds": sres.get("expansion_rounds", 0),
+            **({"subquery_calls": sres["subquery_calls"]} if mode == "subquery" else {}),
             "seed_ids": sres.get("seed_ids", []),
             "new_candidates": sres.get("new_candidates", 0),
             "expansion_skipped": sres.get("expansion_skipped", ""),

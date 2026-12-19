@@ -113,9 +113,9 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 | `SAG2ZH_RERANK_JUDGE` | 空 | `=1` 时用本地 cross-encoder 裁判（`SAG2ZH_RERANK_MODEL` 指向 Qwen3-Reranker 目录），无需 JUDGE_BASE_URL |
 | `SAG2ZH_INITIAL_TOP_K` | `10` | 首跳候选数；官方 SAG2 为 100，放宽可提升召回（本机 MuSiQue 1,000 题 R@5 44.55→52.80） |
 | `SAG2ZH_EXPAND_MODE` | 空 | `=entity` 时扩展词改用大写实体短语（对齐 SAG2 capitalized-names 配方；同基准 52.80→55.36）。⚠️ entity 正则只认大写英文短语，**中文语料必须留空走默认 jieba TF-IDF 扩展**——中文 zh-wiki 留出集 597 题实测：entity 模式恒 no_terms（扩展全灭），默认模式下扩展正常触发（578/597 题满 2 轮），最终 R@5 61.78%→70.07% |
-| `SAG2ZH_RETRIEVAL` | `ladder` | 首轮检索模式: `ladder` / `or` / `rrf` / `tri`(见上文) |
-| `TURBOVEC_EXT_PATH` | 空 | 本地构建的 `turbovec.duckdb_extension`;仅 `tri` 需要 |
-| `EMB_BASE_URL` | 空 | 完整 embeddings 端点(如 `http://host:port/v1/embeddings`);仅 `tri` 需要 |
+| `SAG2ZH_RETRIEVAL` | `ladder` | 首轮检索模式: `ladder` / `or` / `rrf` / `tri` / `subquery` |
+| `TURBOVEC_EXT_PATH` | 空 | 本地构建的 `turbovec.duckdb_extension`;`tri` 和 `subquery` 使用 |
+| `EMB_BASE_URL` | 空 | 完整 embeddings 端点(如 `http://host:port/v1/embeddings`);`tri` 和 `subquery` 使用 |
 | `EMB_MODEL` | `bge-m3` | 嵌入模型名 |
 | `EMB_API_KEY` | 复用 `LLM_API_KEY` | embeddings 端点 Bearer |
 | `SAG2ZH_QUERY_VECTORS` | 空 | 预计算查询向量 `.npy`(行序=语料 questions 顺序;eval 复现用,需 numpy) |
@@ -187,6 +187,26 @@ tri 相对 rrf: +3.83 个百分点(逐题配对 Bootstrap 95% CI [+2.71, +4.99])
 数字不外推,详见实验记录。TurboVec 扩展是
 [duckdb_turbovec](https://github.com/alitrack) 的 4bit 量化向量检索。
 
+
+## 可选的迭代检索 subquery
+
+`search` 和 `eval.py` 支持实验模式 `subquery`。默认仍为 `ladder`。先按上文配置两个扩展、`EMB_BASE_URL`、`EMB_MODEL` 和裁判。以下示例使用本地兼容服务，请替换地址和模型名。
+
+```bash
+python3 sag2zh.py build
+python3 sag2zh.py embed
+export SAG2ZH_RETRIEVAL=subquery
+export SAG2ZH_SUBQUERY_BASE_URL=http://127.0.0.1:8019/v1
+export SAG2ZH_SUBQUERY_MODEL=qwen4-35b-a3b
+export SAG2ZH_SUBQUERY_ROUNDS=2
+python3 sag2zh.py search '温县所在的市所在的省，简称是什么？'
+python3 eval.py --quick --fresh
+```
+
+- 起点固定取向量前 10，不使用 `SAG2ZH_INITIAL_TOP_K`。每轮取最近一批的前两段和原问题生成一个子问题，第二轮附上一条查询。Tantivy OR 与 TurboVec 各取至多 100 条，等权 RRF（k=60）合并，最多追加 5 个未见文档。最终以原问题一次性重排至多 20 段，按分数降序、文档 ID 升序取前五。批量裁判可拆成多个推理批次。`SAG2ZH_EXPAND_MODE` 不参与该路径。
+- 轮数只接受 `0`、`1`、`2`（默认）。每轮最多一次生成请求，连接和读取超时分别为 5 秒和 60 秒，不重试、不跟随生成重定向。0 轮只重排初始向量结果。`SAG2ZH_QUERY_VECTORS` 仅供 eval 的原问题使用，生成后的查询仍需在线嵌入。
+- 生成端点需支持 `/chat/completions`、JSON Schema 和 `chat_template_kwargs.enable_thinking=false`。可选 `SAG2ZH_SUBQUERY_API_KEY` 独立鉴权。问题和证据正文会发往生成端点，子问题发往嵌入端点。仅配置获准接收这些数据的服务。审计文件含问题、子问题和候选 ID，请限制访问。
+- 重复查询或没有新文档时提前停止。生成或后续嵌入请求失败时标记降级并重排已有候选。未启用裁判时跳过生成，裁判全败时保留召回顺序。初始向量不可用、配置错误和原生检索错误直接报错。审计查看 `subquery_usage`、`subquery_search`、`degraded` 和 `final`，评测逐题记录 `subquery_calls`。服务恢复后用 `--fresh` 重测，避免复用已完成的降级题目。
 
 ## 评测结果
 
