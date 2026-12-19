@@ -10,6 +10,7 @@ import sag2zh as s
 def test_two_rounds(monkeypatch):
     monkeypatch.setenv("SAG2ZH_RETRIEVAL", "subquery")
     assert s.retrieval_mode() == "subquery"
+    monkeypatch.setenv("SAG2ZH_SUBQUERY_TOP_K", "10")
     audit = Mock()
     gen = Mock(side_effect=["first bridge", "next bridge"])
     lookup = Mock(side_effect=[list(range(15)), list(range(20))])
@@ -20,6 +21,7 @@ def test_two_rounds(monkeypatch):
     result = s.run_subquery("original", "k", texts, audit, judge,
                              list(range(10)), gen, lookup, 2)
     assert result["final_top5"] == [19, 18, 17, 16, 15]
+    assert result["final_topk"] == list(range(19, 9, -1))
     assert not result["degraded"] and result["new_candidates"] == 10
     assert gen.call_args_list[1].args == ("original", ["10", "11"], "first bridge")
     assert judge.score_many.call_count == 1
@@ -79,7 +81,7 @@ def test_cli(tmp_path):
     env = sag2zh_env(tmp_path, write_sag2zh_corpus(tmp_path, False))
     with HTTPServer(("127.0.0.1", 0), Handler) as srv:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        env.update(SAG2ZH_RETRIEVAL="subquery", SAG2ZH_SUBQUERY_MODEL="test",
+        env.update(SAG2ZH_RETRIEVAL="subquery", SAG2ZH_SUBQUERY_TOP_K="10", SAG2ZH_SUBQUERY_MODEL="test",
                    SAG2ZH_SUBQUERY_BASE_URL=f"http://127.0.0.1:{srv.server_port}/v1")
         try:
             for script, args in [("sag2zh.py", ["build"]), ("sag2zh.py", ["embed"]),
@@ -92,6 +94,8 @@ def test_cli(tmp_path):
             row = json.loads(record.read_text())["per_question"][0]
             assert row["new_candidates"] == 10 and row["subquery_calls"] == 2
             assert not row["sag2_degraded"]
+            assert len(row["sag2_topk"]) == 10
+            assert row["sag2_topk"][:5] == row["sag2_top5"]
         finally:
             srv.shutdown()
 
@@ -143,3 +147,51 @@ def test_http_error(monkeypatch):
         s.generate_subquery("http://local", "model", "q", ["doc"], "")
     assert post.call_count == 1
     post.return_value.json.assert_not_called()
+
+@pytest.mark.parametrize("status", [413, 429])
+def test_embedding_batches(monkeypatch, status):
+    sizes = []
+
+    def post(url, json, **kwargs):
+        items = json["input"]
+        sizes.append(len(items))
+        response = Mock(status_code=200)
+        if len(items) > 2:
+            response.status_code = status
+            response.raise_for_status.side_effect = requests.HTTPError(str(status))
+        response.json.return_value = {"data": [dict(index=i, embedding=[int(items[i])])
+                                             for i in reversed(range(len(items)))]}
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setenv("SAG2ZH_EMB_BATCH", "5")
+    texts = list("01234567")
+    if status == 413:
+        assert s._embed(texts) == [[i] for i in range(8)]
+        assert sizes == [5, 2, 2, 2, 2]
+    else:
+        with pytest.raises(requests.HTTPError):
+            s._embed(texts)
+        assert sizes == [5]
+
+
+def test_single_413(monkeypatch):
+    post = Mock()
+    post.return_value.status_code = 413
+    post.return_value.raise_for_status.side_effect = requests.HTTPError("413")
+    monkeypatch.setattr(requests, "post", post)
+    with pytest.raises(requests.HTTPError):
+        s._embed(["too long"])
+    assert post.call_count == 1
+    monkeypatch.setenv("SAG2ZH_EMB_BATCH", "0")
+    with pytest.raises(ValueError, match="SAG2ZH_EMB_BATCH"):
+        s._embed(["bad"])
+    assert post.call_count == 1
+
+
+@pytest.mark.parametrize("value", ["-1", "0", "21", "3.5", ""])
+def test_invalid_depth(monkeypatch, value):
+    monkeypatch.setenv("SAG2ZH_SUBQUERY_TOP_K", value)
+    monkeypatch.setenv("SAG2ZH_RETRIEVAL", "subquery")
+    with pytest.raises(ValueError, match="SAG2ZH_SUBQUERY_TOP_K"):
+        s.retrieval_mode()

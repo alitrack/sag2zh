@@ -237,22 +237,35 @@ def _emb_headers() -> dict:
     return {"Authorization": f"Bearer {EMB_API_KEY}"} if EMB_API_KEY else {}
 
 
-def _embed(texts: list[str], batch: int = 64) -> list[list[float]]:
+def _embed(texts: list[str], batch: int | None = None) -> list[list[float]]:
     """OpenAI 兼容 embeddings 端点批量嵌入(与 sagwiki._embed 同约定)。"""
     if not EMB_URL:
         raise SystemExit(
             "EMB_BASE_URL 未设置(tri 模式需要 embeddings 端点, "
             "如 http://127.0.0.1:8767/v1/embeddings); "
             "或用 SAG2ZH_QUERY_VECTORS 提供预计算查询向量(eval 复现)")
+    if batch is None:
+        try:
+            batch = int(os.getenv("SAG2ZH_EMB_BATCH", "64"))
+        except ValueError as exc:
+            raise ValueError("SAG2ZH_EMB_BATCH must be a positive integer") from exc
+    if batch <= 0:
+        raise ValueError("SAG2ZH_EMB_BATCH must be a positive integer")
     out = []
-    for i in range(0, len(texts), batch):
+    i = 0
+    while i < len(texts):
         chunk = texts[i:i + batch]
         r = requests.post(EMB_URL, json={"model": EMB_MODEL, "input": chunk},
                           headers=_emb_headers(), timeout=300,
                           proxies={"http": None, "https": None})
+        if r.status_code == 413 and len(chunk) > 1:
+            batch = len(chunk) // 2
+            print(f"[warn] embeddings HTTP 413 at offset {i}, retry batch={batch}", file=sys.stderr)
+            continue
         r.raise_for_status()
         d = r.json()["data"]
         out.extend(ordered_embeddings(d, len(chunk)))
+        i += len(chunk)
     return out
 
 
@@ -552,8 +565,17 @@ def fuse_tri(first, other, vec_ids, limit):
     return [(doc, bm25.get(doc, 0.0)) for doc in order[:limit]]
 
 
+def subquery_depth() -> int:
+    raw = os.getenv("SAG2ZH_SUBQUERY_TOP_K", "5").strip()
+    if raw not in {str(n) for n in range(1, 21)}:
+        raise ValueError("SAG2ZH_SUBQUERY_TOP_K must be an integer from 1 to 20")
+    return int(raw)
+
+
 def retrieval_mode():
     mode = os.environ.get("SAG2ZH_RETRIEVAL", "ladder").strip().lower()
+    if mode == "subquery":
+        subquery_depth()
     if mode not in ("ladder", "or", "rrf", "tri", "subquery"):
         raise ValueError("SAG2ZH_RETRIEVAL must be ladder, or, rrf, tri, or subquery")
     return mode
@@ -742,8 +764,11 @@ def run_subquery(question, qid, texts, audit, judge, initial, generate, lookup, 
         degraded = True
         audit.emit("degraded", reason=failure, mode="retrieval_order")
     audit.emit("subquery_usage", calls=calls, completed=completed, stop=reason)
-    audit.emit("final", top5=ranked[:5], ranked=[pool[i] for i in ranked])
-    return dict(qid=qid, final_top5=ranked[:5], initial_top10=initial, degraded=degraded,
+    depth = subquery_depth()
+    audit.emit("final", top5=ranked[:5], top_k=depth, topk=ranked[:depth],
+               ranked=[pool[i] for i in ranked])
+    return dict(qid=qid, final_top5=ranked[:5], final_topk=ranked[:depth],
+                initial_top10=initial, degraded=degraded,
                 expansion_rounds=completed, seed_ids=seeds, new_candidates=len(pool)-len(initial),
                 expansion_skipped=reason, pool=pool, subquery_calls=calls)
 
@@ -1061,7 +1086,7 @@ def main():
             if retrieval_mode() != "subquery" and not res.get("expansion_rounds"):
                 print("[warn] SAG2 未发生扩展(裁判判 0/无种子/无新候选), "
                       "本次结果≈纯 BM25", file=sys.stderr)
-        for i, did in enumerate(res["final_top5"], 1):
+        for i, did in enumerate(res.get("final_topk", res["final_top5"]), 1):
             print(f"  {i}. [{did}] {texts[did]}")
         if judge:
             print(f"judge: calls={judge.calls} errors={judge.errors} "

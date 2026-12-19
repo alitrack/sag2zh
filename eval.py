@@ -192,6 +192,10 @@ def main():
             "elapsed_s": round(elapsed, 1),
             "audit": str(audit.path),
         }
+        if mode == "subquery":
+            ids = sres["final_topk"]
+            rec.update(sag2_topk=ids, sag2_topk_texts=[texts[i] for i in ids],
+                       recall_at_k=recall5(q["gold"], ids))
         # 二跳找回(仅首跳命中初始 top10 的问题计入分母)
         first_ok = set(q["first_hop"]) & set(sres["initial_top10"])
         pairs = [(d, d in set(sres["final_top5"]) and d not in set(sres["initial_top10"]))
@@ -266,6 +270,10 @@ def main():
         },
         "run_dir": str(run_dir),
     }
+    if mode == "subquery":
+        summary.update(top_k=S.subquery_depth(),
+                       recall_at_k=round(sum(p["recall_at_k"] for p in ps) / n, 4),
+                       complete_at_k=sum(p["recall_at_k"] == 1 for p in ps))
     save({"summary": summary, "per_question": ps})
 
     # results.md
@@ -289,6 +297,9 @@ def main():
               f"{summary['hop2']['ratio']}",
               f"二跳 gold 全体召回: 基线 {summary['hop2']['baseline_top5_second_hop_recall']} "
               f"→ SAG2 {summary['hop2']['sag2_final_second_hop_recall']}"]
+    if mode == "subquery":
+        lines.append(f"Recall@{summary['top_k']} = {summary['recall_at_k']}, "
+                     f"集齐 {summary['complete_at_k']}/{n}")
     (run_dir / "results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n" + "\n".join(lines[-4:]))
     print(f"\nresults: {results}")

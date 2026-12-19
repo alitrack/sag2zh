@@ -188,6 +188,10 @@ tri 相对 rrf: +3.83 个百分点(逐题配对 Bootstrap 95% CI [+2.71, +4.99])
 [duckdb_turbovec](https://github.com/alitrack) 的 4bit 量化向量检索。
 
 
+### 在线嵌入的批量大小
+
+`sag2zh.py embed` 默认每批 64 篇，可用 `SAG2ZH_EMB_BATCH` 指定正整数。服务返回 HTTP 413 时，客户端从当前偏移将本批减半，打印警告并重试，本次嵌入的后续批次沿用缩小后的大小。单篇仍超限或其他 HTTP 错误会直接报错。程序不会截短文档。预计算 `--vectors` 和 `sagwiki.py` 的独立嵌入路径不受此设置影响。
+
 ## 可选的迭代检索 subquery
 
 `search` 和 `eval.py` 支持实验模式 `subquery`。默认仍为 `ladder`。先按上文配置两个扩展、`EMB_BASE_URL`、`EMB_MODEL` 和裁判。以下示例使用本地兼容服务，请替换地址和模型名。
@@ -203,7 +207,8 @@ python3 sag2zh.py search '温县所在的市所在的省，简称是什么？'
 python3 eval.py --quick --fresh
 ```
 
-- 起点固定取向量前 10，不使用 `SAG2ZH_INITIAL_TOP_K`。每轮取最近一批的前两段和原问题生成一个子问题，第二轮附上一条查询。Tantivy OR 与 TurboVec 各取至多 100 条，等权 RRF（k=60）合并，最多追加 5 个未见文档。最终以原问题一次性重排至多 20 段，按分数降序、文档 ID 升序取前五。批量裁判可拆成多个推理批次。`SAG2ZH_EXPAND_MODE` 不参与该路径。
+- 起点固定取向量前 10，不使用 `SAG2ZH_INITIAL_TOP_K`。每轮取最近一批的前两段和原问题生成一个子问题，第二轮附上一条查询。Tantivy OR 与 TurboVec 各取至多 100 条，等权 RRF（k=60）合并，最多追加 5 个未见文档。最终以原问题一次性重排至多 20 段，按分数降序、文档 ID 升序返回结果。批量裁判可拆成多个推理批次。`SAG2ZH_EXPAND_MODE` 不参与该路径。
+- `SAG2ZH_SUBQUERY_TOP_K` 控制 `subquery` 的输出数量，默认 5，范围 1 到 20。候选不足时返回现有全部。设置为 10 后，`search` 最多展示 10 段，Python 结果使用 `final_topk`，`eval.py` 在 `results.json` 中增加 `sag2_topk`、`sag2_topk_texts` 和 `recall_at_k`，汇总提供 `top_k`、`recall_at_k`、`complete_at_k`。原有 `final_top5`、Recall@5 和二跳统计保留前五口径。此设置不会增加候选预算或模型调用。
 - 轮数只接受 `0`、`1`、`2`（默认）。每轮最多一次生成请求，连接和读取超时分别为 5 秒和 60 秒，不重试、不跟随生成重定向。0 轮只重排初始向量结果。`SAG2ZH_QUERY_VECTORS` 仅供 eval 的原问题使用，生成后的查询仍需在线嵌入。
 - 生成端点需支持 `/chat/completions`、JSON Schema 和 `chat_template_kwargs.enable_thinking=false`。可选 `SAG2ZH_SUBQUERY_API_KEY` 独立鉴权。问题和证据正文会发往生成端点，子问题发往嵌入端点。仅配置获准接收这些数据的服务。审计文件含问题、子问题和候选 ID，请限制访问。
 - 重复查询或没有新文档时提前停止。生成或后续嵌入请求失败时标记降级并重排已有候选。未启用裁判时跳过生成，裁判全败时保留召回顺序。初始向量不可用、配置错误和原生检索错误直接报错。审计查看 `subquery_usage`、`subquery_search`、`degraded` 和 `final`，评测逐题记录 `subquery_calls`。服务恢复后用 `--fresh` 重测，避免复用已完成的降级题目。
