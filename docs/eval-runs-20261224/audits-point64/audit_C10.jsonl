@@ -1,0 +1,12 @@
+{"ts": "2026-12-24T06:37:48.468", "stage": "meta", "mode": "eval", "question": "天阙酒店旗舰店所在区旁的河流,是哪个省最大的河流?", "qid": "C10"}
+{"ts": "2026-12-24T06:37:48.600", "stage": "ladder", "level": "L0", "query": "天阙 酒店 旗舰店 所在区 旁 的 河流 是 哪个 省 最大 的 河流", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:48.600", "stage": "ladder", "level": "L1", "query": "天阙 酒店 旗舰店 所在区 河流 最大 河流", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:48.601", "stage": "ladder", "level": "L2", "query": "旗舰店 河流", "hits": 2, "hit_ids": [24, 22]}
+{"ts": "2026-12-24T06:37:48.601", "stage": "baseline_final", "top5": [24, 22], "top10": [24, 22]}
+{"ts": "2026-12-24T06:37:48.722", "stage": "ladder", "level": "L0", "query": "天阙 酒店 旗舰店 所在区 旁 的 河流 是 哪个 省 最大 的 河流", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:48.722", "stage": "ladder", "level": "L1", "query": "天阙 酒店 旗舰店 所在区 河流 最大 河流", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:48.723", "stage": "ladder", "level": "L2", "query": "旗舰店 河流", "hits": 2, "hit_ids": [24, 22]}
+{"ts": "2026-12-24T06:37:48.723", "stage": "initial", "n_hits": 2, "ladder": ["L0", "L1", "L2"], "top": [{"id": 24, "score": 4.3723}, {"id": 22, "score": 3.8735}]}
+{"ts": "2026-12-24T06:37:49.140", "stage": "jev", "n": 2, "round": "hop0", "scores": [{"id": 24, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 22, "p": null, "raw": "", "err": "empty_content(finish=length)"}]}
+{"ts": "2026-12-24T06:37:49.140", "stage": "degraded", "reason": "judge_down:all 2 candidates unscored: empty_content(finish=length)", "mode": "pure_bm25"}
+{"ts": "2026-12-24T06:37:49.151", "stage": "judge_usage", "calls": 4, "errors": 2, "avg_latency_s": 0.205, "latencies": [0.194, 0.215, 0.212, 0.2]}

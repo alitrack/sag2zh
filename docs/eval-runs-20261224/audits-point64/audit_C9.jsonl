@@ -1,0 +1,27 @@
+{"ts": "2026-12-24T06:37:46.578", "stage": "meta", "mode": "eval", "question": "云梦互联网公司的数据中心位于哪个自治区?", "qid": "C9"}
+{"ts": "2026-12-24T06:37:46.708", "stage": "ladder", "level": "L0", "query": "云梦 互联网 公司 的 数据中心 位于 哪个 自治区", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:46.708", "stage": "ladder", "level": "L1", "query": "云梦 互联网 公司 数据中心 自治区", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:46.709", "stage": "ladder", "level": "L2", "query": "数据中心 云梦", "hits": 3, "hit_ids": [20, 35, 36]}
+{"ts": "2026-12-24T06:37:46.709", "stage": "baseline_final", "top5": [20, 35, 36], "top10": [20, 35, 36]}
+{"ts": "2026-12-24T06:37:46.830", "stage": "ladder", "level": "L0", "query": "云梦 互联网 公司 的 数据中心 位于 哪个 自治区", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:46.830", "stage": "ladder", "level": "L1", "query": "云梦 互联网 公司 数据中心 自治区", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:46.831", "stage": "ladder", "level": "L2", "query": "数据中心 云梦", "hits": 3, "hit_ids": [20, 35, 36]}
+{"ts": "2026-12-24T06:37:46.831", "stage": "initial", "n_hits": 3, "ladder": ["L0", "L1", "L2"], "top": [{"id": 20, "score": 3.4769}, {"id": 35, "score": 3.281}, {"id": 36, "score": 2.9269}]}
+{"ts": "2026-12-24T06:37:47.336", "stage": "jev", "n": 3, "round": "hop0", "scores": [{"id": 20, "p": 0.95, "raw": "0.95", "err": null}, {"id": 35, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 36, "p": null, "raw": "", "err": "empty_content(finish=length)"}]}
+{"ts": "2026-12-24T06:37:47.337", "stage": "expand_terms", "hop": 1, "terms": [{"term": "运营", "score": 4.21, "tf": 1, "df": 1, "seed_id": 20}, {"term": "西部", "score": 4.21, "tf": 1, "df": 1, "seed_id": 20}, {"term": "乌鲁木齐市", "score": 3.362, "tf": 1, "df": 3, "seed_id": 20}]}
+{"ts": "2026-12-24T06:37:47.338", "stage": "expand_search", "hop": 1, "term": "运营", "variant": false, "hits": 1, "new": [], "ms": 1.0}
+{"ts": "2026-12-24T06:37:47.339", "stage": "expand_search", "hop": 1, "term": "西部", "variant": false, "hits": 1, "new": [], "ms": 0.6}
+{"ts": "2026-12-24T06:37:47.340", "stage": "expand_search", "hop": 1, "term": "乌鲁木齐市", "variant": false, "hits": 3, "new": [21, 66], "ms": 0.6}
+{"ts": "2026-12-24T06:37:47.340", "stage": "expand_search", "hop": 1, "term": "乌鲁木齐", "variant": true, "hits": 1, "new": [67], "ms": 0.4}
+{"ts": "2026-12-24T06:37:47.340", "stage": "expand_new", "hop": 1, "per_term": [{"term": "运营", "variant": false, "hits": 1, "new": []}, {"term": "西部", "variant": false, "hits": 1, "new": []}, {"term": "乌鲁木齐市", "variant": false, "hits": 3, "new": [21, 66]}, {"term": "乌鲁木齐", "variant": true, "hits": 1, "new": [67]}], "new_ids": [21, 67, 66]}
+{"ts": "2026-12-24T06:37:47.886", "stage": "jev", "n": 3, "round": "hop1", "scores": [{"id": 21, "p": 0.97, "raw": "0.97", "err": null}, {"id": 67, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 66, "p": null, "raw": "", "err": "empty_content(finish=length)"}]}
+{"ts": "2026-12-24T06:37:47.887", "stage": "expand_terms", "hop": 2, "terms": [{"term": "新疆维吾尔自治区", "score": 4.21, "tf": 1, "df": 1, "seed_id": 21}, {"term": "乌鲁木齐市", "score": 3.362, "tf": 1, "df": 3, "seed_id": 21}, {"term": "首府", "score": 3.111, "tf": 1, "df": 4, "seed_id": 21}]}
+{"ts": "2026-12-24T06:37:47.889", "stage": "expand_search", "hop": 2, "term": "新疆维吾尔自治区", "variant": false, "hits": 1, "new": [], "ms": 1.9}
+{"ts": "2026-12-24T06:37:47.890", "stage": "expand_search", "hop": 2, "term": "新疆维吾尔自治", "variant": true, "hits": 0, "new": [], "ms": 0.7}
+{"ts": "2026-12-24T06:37:47.891", "stage": "expand_search", "hop": 2, "term": "乌鲁木齐市", "variant": false, "hits": 3, "new": [], "ms": 0.5}
+{"ts": "2026-12-24T06:37:47.891", "stage": "expand_search", "hop": 2, "term": "乌鲁木齐", "variant": true, "hits": 1, "new": [], "ms": 0.5}
+{"ts": "2026-12-24T06:37:47.892", "stage": "expand_search", "hop": 2, "term": "首府", "variant": false, "hits": 4, "new": [10, 81, 84], "ms": 0.6}
+{"ts": "2026-12-24T06:37:47.892", "stage": "expand_new", "hop": 2, "per_term": [{"term": "新疆维吾尔自治区", "variant": false, "hits": 1, "new": []}, {"term": "新疆维吾尔自治", "variant": true, "hits": 0, "new": []}, {"term": "乌鲁木齐市", "variant": false, "hits": 3, "new": []}, {"term": "乌鲁木齐", "variant": true, "hits": 1, "new": []}, {"term": "首府", "variant": false, "hits": 4, "new": [10, 81, 84]}], "new_ids": [10, 81, 84]}
+{"ts": "2026-12-24T06:37:48.458", "stage": "jev", "n": 3, "round": "hop2", "scores": [{"id": 10, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 81, "p": 0.9, "raw": "0.9", "err": null}, {"id": 84, "p": null, "raw": "", "err": "empty_content(finish=length)"}]}
+{"ts": "2026-12-24T06:37:48.459", "stage": "final", "top5": [21, 20, 81, 67, 66], "ranked": [{"id": 21, "jev": 0.97, "bm25": 3.7325, "hop": 1, "exp_term": "乌鲁木齐市"}, {"id": 20, "jev": 0.95, "bm25": 3.4769, "hop": 0, "exp_term": null}, {"id": 81, "jev": 0.9, "bm25": 3.4535, "hop": 2, "exp_term": "首府"}, {"id": 67, "jev": null, "bm25": 4.6731, "hop": 1, "exp_term": "乌鲁木齐"}, {"id": 66, "jev": null, "bm25": 3.7325, "hop": 1, "exp_term": "乌鲁木齐市"}, {"id": 10, "jev": null, "bm25": 3.4535, "hop": 2, "exp_term": "首府"}, {"id": 84, "jev": null, "bm25": 3.4535, "hop": 2, "exp_term": "首府"}, {"id": 35, "jev": null, "bm25": 3.281, "hop": 0, "exp_term": null}, {"id": 36, "jev": null, "bm25": 2.9269, "hop": 0, "exp_term": null}]}
+{"ts": "2026-12-24T06:37:48.468", "stage": "judge_usage", "calls": 16, "errors": 6, "avg_latency_s": 0.244, "latencies": [0.237, 0.24, 0.249, 0.226, 0.253, 0.245, 0.267, 0.287, 0.244, 0.252, 0.255, 0.105, 0.226, 0.308, 0.258, 0.255]}

@@ -1,0 +1,695 @@
+{
+ "summary": {
+  "retrieval": "ladder",
+  "n_questions": 10,
+  "recall5_evidence_baseline": 0.5333,
+  "recall5_evidence_sag2": 0.9667,
+  "delta": 0.4333,
+  "hop2": {
+   "first_hop_hit_initial_top10": 10,
+   "pairs_total": 13,
+   "pairs_recovered_by_expansion": 10,
+   "ratio": 0.7692,
+   "baseline_top5_second_hop_recall": 0.1538,
+   "sag2_final_second_hop_recall": 0.9231
+  },
+  "judge": {
+   "backend": "ListwiseJudge",
+   "calls": 30,
+   "errors": 1,
+   "avg_latency_s": 0.128,
+   "degraded_questions": [],
+   "zero_expansion_questions": [
+    "C3"
+   ]
+  },
+  "run_dir": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41"
+ },
+ "per_question": [
+  {
+   "qid": "C1",
+   "question": "星澜科技总部所在省份位于我国哪个区域?",
+   "hops": 3,
+   "gold": [
+    1,
+    2,
+    3
+   ],
+   "first_hop": [
+    1
+   ],
+   "second_hop_gold": [
+    2,
+    3
+   ],
+   "baseline_top5": [
+    85,
+    25,
+    26,
+    1
+   ],
+   "baseline_top5_texts": [
+    "华创电子的总部位于深圳市。",
+    "星澜科技的员工规模超过一万人。",
+    "星澜科技去年发布了新款办公软件。",
+    "星澜科技是一家总部位于杭州市的软件企业。"
+   ],
+   "sag2_top5": [
+    1,
+    3,
+    2,
+    49,
+    48
+   ],
+   "sag2_top5_texts": [
+    "星澜科技是一家总部位于杭州市的软件企业。",
+    "浙江省位于我国东部地区。",
+    "杭州是浙江省的省会城市。",
+    "浙江省的海岸线很长。",
+    "浙江省的GDP位居全国前列。"
+   ],
+   "sag2_initial_top10": [
+    85,
+    25,
+    26,
+    1
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    3,
+    48
+   ],
+   "new_candidates": 18,
+   "expansion_skipped": "",
+   "judge_calls": 3,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 0.3333333333333333,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 1.4,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C1.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     2,
+     true
+    ],
+    [
+     3,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C2",
+   "question": "云帆生物公司的创始人毕业于哪所大学?",
+   "hops": 2,
+   "gold": [
+    4,
+    5
+   ],
+   "first_hop": [
+    4
+   ],
+   "second_hop_gold": [
+    5
+   ],
+   "baseline_top5": [
+    50,
+    4
+   ],
+   "baseline_top5_texts": [
+    "浙江大学是教育部直属的全国重点大学。",
+    "云帆生物公司由创始人陈默于2016年创立。"
+   ],
+   "sag2_top5": [
+    4,
+    5,
+    50,
+    39,
+    42
+   ],
+   "sag2_top5_texts": [
+    "云帆生物公司由创始人陈默于2016年创立。",
+    "陈默是浙江大学生命科学学院的2008届校友。",
+    "浙江大学是教育部直属的全国重点大学。",
+    "作家陈默出版了多部长篇小说。",
+    "演员陈默参演了一部古装剧。"
+   ],
+   "sag2_initial_top10": [
+    50,
+    4
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 1,
+   "seed_ids": [
+    5
+   ],
+   "new_candidates": 3,
+   "expansion_skipped": "",
+   "judge_calls": 2,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 0.9,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C2.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     5,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C3",
+   "question": "青崖山所在的市有什么别称?",
+   "hops": 2,
+   "gold": [
+    6,
+    7
+   ],
+   "first_hop": [
+    6
+   ],
+   "second_hop_gold": [
+    7
+   ],
+   "baseline_top5": [
+    7,
+    6
+   ],
+   "baseline_top5_texts": [
+    "丽水市山明水秀,素有“山水之地”的别称。",
+    "青崖山是浙江省的一座知名山峰,位于丽水市境内。"
+   ],
+   "sag2_top5": [
+    7,
+    6
+   ],
+   "sag2_top5_texts": [
+    "丽水市山明水秀,素有“山水之地”的别称。",
+    "青崖山是浙江省的一座知名山峰,位于丽水市境内。"
+   ],
+   "sag2_initial_top10": [
+    7,
+    6
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 0,
+   "seed_ids": [
+    7,
+    6
+   ],
+   "new_candidates": 0,
+   "expansion_skipped": "",
+   "judge_calls": 1,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 1.0,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 0.5,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C3.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     7,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C4",
+   "question": "银河轨道交通公司的创始人是哪里人?",
+   "hops": 3,
+   "gold": [
+    8,
+    9,
+    10
+   ],
+   "first_hop": [
+    8
+   ],
+   "second_hop_gold": [
+    9,
+    10
+   ],
+   "baseline_top5": [
+    4,
+    8,
+    29
+   ],
+   "baseline_top5_texts": [
+    "云帆生物公司由创始人陈默于2016年创立。",
+    "银河轨道交通公司由刘毅于2015年创办。",
+    "银河轨道交通公司承接了多条市域快线。"
+   ],
+   "sag2_top5": [
+    9,
+    8,
+    29,
+    55,
+    54
+   ],
+   "sag2_top5_texts": [
+    "刘毅出生并成长于银川市。",
+    "银河轨道交通公司由刘毅于2015年创办。",
+    "银河轨道交通公司承接了多条市域快线。",
+    "银川的贺兰山葡萄酒很有名。",
+    "银川市有著名的西夏王陵。"
+   ],
+   "sag2_initial_top10": [
+    4,
+    8,
+    29
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    54,
+    55
+   ],
+   "new_candidates": 6,
+   "expansion_skipped": "",
+   "judge_calls": 6,
+   "judge_errors": 1,
+   "judge_latencies": [
+    0.194,
+    0.19,
+    0.063,
+    0.063
+   ],
+   "recall5_baseline": 0.3333333333333333,
+   "recall5_sag2": 0.6666666666666666,
+   "elapsed_s": 3.8,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C4.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     9,
+     true
+    ],
+    [
+     10,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C5",
+   "question": "青山新能源的主力车型在哪届车展上首次亮相?",
+   "hops": 2,
+   "gold": [
+    11,
+    12
+   ],
+   "first_hop": [
+    11
+   ],
+   "second_hop_gold": [
+    12
+   ],
+   "baseline_top5": [
+    11
+   ],
+   "baseline_top5_texts": [
+    "青山新能源公司的主力车型是“山水”系列电动车。"
+   ],
+   "sag2_top5": [
+    12,
+    11,
+    56,
+    7,
+    97
+   ],
+   "sag2_top5_texts": [
+    "“山水”系列电动车于2024年成都国际车展首次亮相。",
+    "青山新能源公司的主力车型是“山水”系列电动车。",
+    "2024年成都国际车展共展出车辆超过两千辆。",
+    "丽水市山明水秀,素有“山水之地”的别称。",
+    "长风汽车生产纯电动卡车。"
+   ],
+   "sag2_initial_top10": [
+    11
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    56
+   ],
+   "new_candidates": 11,
+   "expansion_skipped": "",
+   "judge_calls": 3,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 1.8,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C5.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     12,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C6",
+   "question": "白塔食品集团的工厂所在城市以哪种名酒著称?",
+   "hops": 2,
+   "gold": [
+    13,
+    14
+   ],
+   "first_hop": [
+    13
+   ],
+   "second_hop_gold": [
+    14
+   ],
+   "baseline_top5": [
+    57,
+    38,
+    32,
+    31,
+    13
+   ],
+   "baseline_top5_texts": [
+    "成都的美食以辣味著称。",
+    "天阙酒店以江南园林风格著称。",
+    "白塔食品集团去年扩建了一条生产线。",
+    "白塔食品的产品出口到东南亚多个国家。",
+    "白塔食品集团在四川省宜宾市设有主要生产基地。"
+   ],
+   "sag2_top5": [
+    14,
+    13,
+    59,
+    32,
+    60
+   ],
+   "sag2_top5_texts": [
+    "宜宾市是著名白酒“五粮液”的产地。",
+    "白塔食品集团在四川省宜宾市设有主要生产基地。",
+    "五粮液酒厂的历史可以追溯到明代。",
+    "白塔食品集团去年扩建了一条生产线。",
+    "宜宾的竹资源很丰富。"
+   ],
+   "sag2_initial_top10": [
+    57,
+    38,
+    32,
+    31,
+    13
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    59
+   ],
+   "new_candidates": 10,
+   "expansion_skipped": "",
+   "judge_calls": 3,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 2.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C6.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     14,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C7",
+   "question": "蓝川药业研发中心所在的市位于哪个湖的南岸?",
+   "hops": 2,
+   "gold": [
+    15,
+    16
+   ],
+   "first_hop": [
+    15
+   ],
+   "second_hop_gold": [
+    16
+   ],
+   "baseline_top5": [
+    28,
+    15,
+    33
+   ],
+   "baseline_top5_texts": [
+    "云帆生物的主营业务是抗体药物研发。",
+    "蓝川药业的研究中心设在江苏省苏州市。",
+    "蓝川药业去年发布了新的招聘计划。"
+   ],
+   "sag2_top5": [
+    16,
+    15,
+    17,
+    86,
+    62
+   ],
+   "sag2_top5_texts": [
+    "苏州市位于太湖的南岸。",
+    "蓝川药业的研究中心设在江苏省苏州市。",
+    "太湖是江苏省面积最大的淡水湖。",
+    "无锡市是著名的太湖之滨城市。",
+    "苏州的丝绸产业历史悠久。"
+   ],
+   "sag2_initial_top10": [
+    28,
+    15,
+    33
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    86
+   ],
+   "new_candidates": 7,
+   "expansion_skipped": "",
+   "judge_calls": 3,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 1.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C7.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     16,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C8",
+   "question": "乌镇影业的摄影棚基地所在地是哪类著名城市?",
+   "hops": 2,
+   "gold": [
+    18,
+    19
+   ],
+   "first_hop": [
+    18
+   ],
+   "second_hop_gold": [
+    19
+   ],
+   "baseline_top5": [
+    18,
+    34
+   ],
+   "baseline_top5_texts": [
+    "乌镇影业的摄影棚基地坐落在浙江省绍兴市。",
+    "乌镇影业投资拍摄了多部古装电影。"
+   ],
+   "sag2_top5": [
+    18,
+    19,
+    65,
+    64,
+    34
+   ],
+   "sag2_top5_texts": [
+    "乌镇影业的摄影棚基地坐落在浙江省绍兴市。",
+    "绍兴市是国家历史文化名城,以水乡古镇闻名。",
+    "绍兴市是著名诗人鲁迅的故乡。",
+    "绍兴的黄酒很有名。",
+    "乌镇影业投资拍摄了多部古装电影。"
+   ],
+   "sag2_initial_top10": [
+    18,
+    34
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    19,
+    65
+   ],
+   "new_candidates": 12,
+   "expansion_skipped": "",
+   "judge_calls": 3,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 2.0,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C8.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     19,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C9",
+   "question": "云梦互联网公司的数据中心位于哪个自治区?",
+   "hops": 2,
+   "gold": [
+    20,
+    21
+   ],
+   "first_hop": [
+    20
+   ],
+   "second_hop_gold": [
+    21
+   ],
+   "baseline_top5": [
+    20,
+    35,
+    36
+   ],
+   "baseline_top5_texts": [
+    "云梦互联网公司在乌鲁木齐市运营着其西部数据中心。",
+    "云梦互联网公司在北京设有分公司。",
+    "云梦互联网公司的月活跃用户超过五千万。"
+   ],
+   "sag2_top5": [
+    21,
+    20,
+    66,
+    35,
+    67
+   ],
+   "sag2_top5_texts": [
+    "乌鲁木齐市是新疆维吾尔自治区的首府。",
+    "云梦互联网公司在乌鲁木齐市运营着其西部数据中心。",
+    "乌鲁木齐市有天山国际机场。",
+    "云梦互联网公司在北京设有分公司。",
+    "乌鲁木齐的葡萄干很有名。"
+   ],
+   "sag2_initial_top10": [
+    20,
+    35,
+    36
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    21,
+    66
+   ],
+   "new_candidates": 6,
+   "expansion_skipped": "",
+   "judge_calls": 3,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 1.2,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C9.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     21,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C10",
+   "question": "天阙酒店旗舰店所在区旁的河流,是哪个省最大的河流?",
+   "hops": 3,
+   "gold": [
+    22,
+    23,
+    24
+   ],
+   "first_hop": [
+    22
+   ],
+   "second_hop_gold": [
+    23,
+    24
+   ],
+   "baseline_top5": [
+    24,
+    22
+   ],
+   "baseline_top5_texts": [
+    "钱塘江是浙江省最大的河流。",
+    "天阙酒店的旗舰店开在杭州市滨江区。"
+   ],
+   "sag2_top5": [
+    22,
+    23,
+    24,
+    72,
+    71
+   ],
+   "sag2_top5_texts": [
+    "天阙酒店的旗舰店开在杭州市滨江区。",
+    "滨江区位于杭州钱塘江南岸。",
+    "钱塘江是浙江省最大的河流。",
+    "钱塘江流域的径流量很大。",
+    "钱塘江大潮是著名的自然奇观。"
+   ],
+   "sag2_initial_top10": [
+    24,
+    22
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    23,
+    72
+   ],
+   "new_candidates": 15,
+   "expansion_skipped": "",
+   "judge_calls": 3,
+   "judge_errors": 0,
+   "judge_latencies": [],
+   "recall5_baseline": 0.6666666666666666,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 2.3,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-qwen-listwise/20261224-063811-774321-000c41/audit_C10.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     23,
+     true
+    ],
+    [
+     24,
+     false
+    ]
+   ]
+  }
+ ],
+ "fingerprint": "920ee8b04484c43a05b5b69f6a411adb75dee183ee59f5658a1b158f271c0af5"
+}

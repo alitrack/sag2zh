@@ -1,0 +1,26 @@
+{"ts": "2026-12-24T06:37:40.642", "stage": "meta", "mode": "eval", "question": "银河轨道交通公司的创始人是哪里人?", "qid": "C4"}
+{"ts": "2026-12-24T06:37:40.789", "stage": "ladder", "level": "L0", "query": "银河 轨道交通 公司 的 创始人 是 哪里 人", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:40.790", "stage": "ladder", "level": "L1", "query": "银河 轨道交通 公司 创始人", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:40.791", "stage": "ladder", "level": "L2", "query": "创始人 银河", "hits": 3, "hit_ids": [4, 8, 29]}
+{"ts": "2026-12-24T06:37:40.791", "stage": "baseline_final", "top5": [4, 8, 29], "top10": [4, 8, 29]}
+{"ts": "2026-12-24T06:37:40.909", "stage": "ladder", "level": "L0", "query": "银河 轨道交通 公司 的 创始人 是 哪里 人", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:40.909", "stage": "ladder", "level": "L1", "query": "银河 轨道交通 公司 创始人", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:40.910", "stage": "ladder", "level": "L2", "query": "创始人 银河", "hits": 3, "hit_ids": [4, 8, 29]}
+{"ts": "2026-12-24T06:37:40.910", "stage": "initial", "n_hits": 3, "ladder": ["L0", "L1", "L2"], "top": [{"id": 4, "score": 3.6645}, {"id": 8, "score": 3.4035}, {"id": 29, "score": 3.4035}]}
+{"ts": "2026-12-24T06:37:41.359", "stage": "jev", "n": 3, "round": "hop0", "scores": [{"id": 4, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 8, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 29, "p": 0.03, "raw": "0.03", "err": null}]}
+{"ts": "2026-12-24T06:37:41.361", "stage": "expand_terms", "hop": 1, "terms": [{"term": "承接", "score": 4.21, "tf": 1, "df": 1, "seed_id": 29}, {"term": "市域", "score": 4.21, "tf": 1, "df": 1, "seed_id": 29}, {"term": "快线", "score": 4.21, "tf": 1, "df": 1, "seed_id": 29}, {"term": "多条", "score": 3.699, "tf": 1, "df": 2, "seed_id": 29}]}
+{"ts": "2026-12-24T06:37:41.364", "stage": "expand_search", "hop": 1, "term": "承接", "variant": false, "hits": 1, "new": [], "ms": 2.8}
+{"ts": "2026-12-24T06:37:41.365", "stage": "expand_search", "hop": 1, "term": "市域", "variant": false, "hits": 1, "new": [], "ms": 1.6}
+{"ts": "2026-12-24T06:37:41.367", "stage": "expand_search", "hop": 1, "term": "快线", "variant": false, "hits": 1, "new": [], "ms": 1.1}
+{"ts": "2026-12-24T06:37:41.368", "stage": "expand_search", "hop": 1, "term": "多条", "variant": false, "hits": 2, "new": [96], "ms": 1.1}
+{"ts": "2026-12-24T06:37:41.368", "stage": "expand_new", "hop": 1, "per_term": [{"term": "承接", "variant": false, "hits": 1, "new": []}, {"term": "市域", "variant": false, "hits": 1, "new": []}, {"term": "快线", "variant": false, "hits": 1, "new": []}, {"term": "多条", "variant": false, "hits": 2, "new": [96]}], "new_ids": [96]}
+{"ts": "2026-12-24T06:37:41.505", "stage": "jev", "n": 1, "round": "hop1", "scores": [{"id": 96, "p": 0.02, "raw": "0.02", "err": null}]}
+{"ts": "2026-12-24T06:37:41.505", "stage": "expand_terms", "hop": 2, "terms": [{"term": "星野", "score": 4.21, "tf": 1, "df": 1, "seed_id": 96}, {"term": "旅游", "score": 4.21, "tf": 1, "df": 1, "seed_id": 96}, {"term": "推出", "score": 4.21, "tf": 1, "df": 1, "seed_id": 96}, {"term": "自驾", "score": 4.21, "tf": 1, "df": 1, "seed_id": 96}, {"term": "路线", "score": 4.21, "tf": 1, "df": 1, "seed_id": 96}]}
+{"ts": "2026-12-24T06:37:41.509", "stage": "expand_search", "hop": 2, "term": "星野", "variant": false, "hits": 1, "new": [], "ms": 3.4}
+{"ts": "2026-12-24T06:37:41.511", "stage": "expand_search", "hop": 2, "term": "旅游", "variant": false, "hits": 1, "new": [], "ms": 1.8}
+{"ts": "2026-12-24T06:37:41.513", "stage": "expand_search", "hop": 2, "term": "推出", "variant": false, "hits": 1, "new": [], "ms": 2.4}
+{"ts": "2026-12-24T06:37:41.516", "stage": "expand_search", "hop": 2, "term": "自驾", "variant": false, "hits": 1, "new": [], "ms": 2.6}
+{"ts": "2026-12-24T06:37:41.518", "stage": "expand_search", "hop": 2, "term": "路线", "variant": false, "hits": 1, "new": [], "ms": 1.7}
+{"ts": "2026-12-24T06:37:41.518", "stage": "expand_new", "hop": 2, "per_term": [{"term": "星野", "variant": false, "hits": 1, "new": []}, {"term": "旅游", "variant": false, "hits": 1, "new": []}, {"term": "推出", "variant": false, "hits": 1, "new": []}, {"term": "自驾", "variant": false, "hits": 1, "new": []}, {"term": "路线", "variant": false, "hits": 1, "new": []}], "new_ids": []}
+{"ts": "2026-12-24T06:37:41.518", "stage": "final", "top5": [29, 96, 4, 8], "ranked": [{"id": 29, "jev": 0.03, "bm25": 3.4035, "hop": 0, "exp_term": null}, {"id": 96, "jev": 0.02, "bm25": 3.6093, "hop": 1, "exp_term": "多条"}, {"id": 4, "jev": null, "bm25": 3.6645, "hop": 0, "exp_term": null}, {"id": 8, "jev": null, "bm25": 3.4035, "hop": 0, "exp_term": null}]}
+{"ts": "2026-12-24T06:37:41.525", "stage": "judge_usage", "calls": 6, "errors": 2, "avg_latency_s": 0.2, "latencies": [0.215, 0.219, 0.243, 0.185, 0.203, 0.135]}

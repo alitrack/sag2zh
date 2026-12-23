@@ -1,0 +1,12 @@
+{"ts": "2026-12-24T06:37:39.882", "stage": "meta", "mode": "eval", "question": "青崖山所在的市有什么别称?", "qid": "C3"}
+{"ts": "2026-12-24T06:37:40.001", "stage": "ladder", "level": "L0", "query": "青崖山 所在 的 市 有 什么 别称", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:40.001", "stage": "ladder", "level": "L1", "query": "青崖山 别称", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:40.002", "stage": "ladder", "level": "L2", "query": "青崖山 别称", "hits": 2, "hit_ids": [7, 6]}
+{"ts": "2026-12-24T06:37:40.002", "stage": "baseline_final", "top5": [7, 6], "top10": [7, 6]}
+{"ts": "2026-12-24T06:37:40.120", "stage": "ladder", "level": "L0", "query": "青崖山 所在 的 市 有 什么 别称", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:40.120", "stage": "ladder", "level": "L1", "query": "青崖山 别称", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:40.121", "stage": "ladder", "level": "L2", "query": "青崖山 别称", "hits": 2, "hit_ids": [7, 6]}
+{"ts": "2026-12-24T06:37:40.121", "stage": "initial", "n_hits": 2, "ladder": ["L0", "L1", "L2"], "top": [{"id": 7, "score": 4.1078}, {"id": 6, "score": 3.4769}]}
+{"ts": "2026-12-24T06:37:40.633", "stage": "jev", "n": 2, "round": "hop0", "scores": [{"id": 7, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 6, "p": null, "raw": "", "err": "empty_content(finish=length)"}]}
+{"ts": "2026-12-24T06:37:40.633", "stage": "degraded", "reason": "judge_down:all 2 candidates unscored: empty_content(finish=length)", "mode": "pure_bm25"}
+{"ts": "2026-12-24T06:37:40.641", "stage": "judge_usage", "calls": 4, "errors": 2, "avg_latency_s": 0.255, "latencies": [0.254, 0.257, 0.251, 0.256]}

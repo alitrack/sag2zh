@@ -1,0 +1,20 @@
+{"ts": "2026-12-24T06:37:38.662", "stage": "meta", "mode": "eval", "question": "云帆生物公司的创始人毕业于哪所大学?", "qid": "C2"}
+{"ts": "2026-12-24T06:37:38.801", "stage": "ladder", "level": "L0", "query": "云帆 生物 公司 的 创始人 毕业 于 哪 所 大学", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:38.801", "stage": "ladder", "level": "L1", "query": "云帆 生物 公司 创始人 毕业 大学", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:38.802", "stage": "ladder", "level": "L2", "query": "创始人 大学", "hits": 2, "hit_ids": [50, 4]}
+{"ts": "2026-12-24T06:37:38.802", "stage": "baseline_final", "top5": [50, 4], "top10": [50, 4]}
+{"ts": "2026-12-24T06:37:38.926", "stage": "ladder", "level": "L0", "query": "云帆 生物 公司 的 创始人 毕业 于 哪 所 大学", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:38.926", "stage": "ladder", "level": "L1", "query": "云帆 生物 公司 创始人 毕业 大学", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:38.927", "stage": "ladder", "level": "L2", "query": "创始人 大学", "hits": 2, "hit_ids": [50, 4]}
+{"ts": "2026-12-24T06:37:38.927", "stage": "initial", "n_hits": 2, "ladder": ["L0", "L1", "L2"], "top": [{"id": 50, "score": 3.8735}, {"id": 4, "score": 3.6645}]}
+{"ts": "2026-12-24T06:37:39.333", "stage": "jev", "n": 2, "round": "hop0", "scores": [{"id": 50, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 4, "p": 0.95, "raw": "0.95", "err": null}]}
+{"ts": "2026-12-24T06:37:39.334", "stage": "expand_terms", "hop": 1, "terms": [{"term": "陈默于", "score": 4.21, "tf": 1, "df": 1, "seed_id": 4}, {"term": "2016", "score": 4.21, "tf": 1, "df": 1, "seed_id": 4}, {"term": "创立", "score": 4.21, "tf": 1, "df": 1, "seed_id": 4}]}
+{"ts": "2026-12-24T06:37:39.337", "stage": "expand_search", "hop": 1, "term": "陈默于", "variant": false, "hits": 1, "new": [], "ms": 2.9}
+{"ts": "2026-12-24T06:37:39.340", "stage": "expand_search", "hop": 1, "term": "陈默", "variant": true, "hits": 3, "new": [39, 42, 5], "ms": 2.2}
+{"ts": "2026-12-24T06:37:39.342", "stage": "expand_search", "hop": 1, "term": "2016", "variant": false, "hits": 1, "new": [], "ms": 2.5}
+{"ts": "2026-12-24T06:37:39.345", "stage": "expand_search", "hop": 1, "term": "创立", "variant": false, "hits": 1, "new": [], "ms": 2.8}
+{"ts": "2026-12-24T06:37:39.346", "stage": "expand_new", "hop": 1, "per_term": [{"term": "陈默于", "variant": false, "hits": 1, "new": []}, {"term": "陈默", "variant": true, "hits": 3, "new": [39, 42, 5]}, {"term": "2016", "variant": false, "hits": 1, "new": []}, {"term": "创立", "variant": false, "hits": 1, "new": []}], "new_ids": [39, 42, 5]}
+{"ts": "2026-12-24T06:37:39.879", "stage": "jev", "n": 3, "round": "hop1", "scores": [{"id": 39, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 42, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 5, "p": null, "raw": "", "err": "empty_content(finish=length)"}]}
+{"ts": "2026-12-24T06:37:39.879", "stage": "degraded", "reason": "judge_down:all 3 candidates unscored: empty_content(finish=length)", "mode": "partial_bm25"}
+{"ts": "2026-12-24T06:37:39.879", "stage": "final", "top5": [4, 50, 39, 42, 5], "ranked": [{"id": 4, "jev": 0.95, "bm25": 3.6645, "hop": 0, "exp_term": null}, {"id": 50, "jev": null, "bm25": 3.8735, "hop": 0, "exp_term": null}, {"id": 39, "jev": null, "bm25": 3.4922, "hop": 1, "exp_term": "陈默"}, {"id": 42, "jev": null, "bm25": 3.4922, "hop": 1, "exp_term": "陈默"}, {"id": 5, "jev": null, "bm25": 2.9269, "hop": 1, "exp_term": "陈默"}]}
+{"ts": "2026-12-24T06:37:39.882", "stage": "judge_usage", "calls": 9, "errors": 4, "avg_latency_s": 0.237, "latencies": [0.21, 0.215, 0.19, 0.235, 0.245, 0.258, 0.248, 0.258, 0.274]}

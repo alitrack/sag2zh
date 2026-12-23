@@ -1,0 +1,12 @@
+{"ts": "2026-12-24T06:37:45.850", "stage": "meta", "mode": "eval", "question": "乌镇影业的摄影棚基地所在地是哪类著名城市?", "qid": "C8"}
+{"ts": "2026-12-24T06:37:45.994", "stage": "ladder", "level": "L0", "query": "乌镇 影业 的 摄影棚 基地 所在地 是 哪类 著名 城市", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:45.994", "stage": "ladder", "level": "L1", "query": "乌镇 影业 摄影棚 基地 所在地 著名 城市", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:45.995", "stage": "ladder", "level": "L2", "query": "摄影棚 乌镇", "hits": 2, "hit_ids": [18, 34]}
+{"ts": "2026-12-24T06:37:45.995", "stage": "baseline_final", "top5": [18, 34], "top10": [18, 34]}
+{"ts": "2026-12-24T06:37:46.114", "stage": "ladder", "level": "L0", "query": "乌镇 影业 的 摄影棚 基地 所在地 是 哪类 著名 城市", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:46.114", "stage": "ladder", "level": "L1", "query": "乌镇 影业 摄影棚 基地 所在地 著名 城市", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:46.115", "stage": "ladder", "level": "L2", "query": "摄影棚 乌镇", "hits": 2, "hit_ids": [18, 34]}
+{"ts": "2026-12-24T06:37:46.115", "stage": "initial", "n_hits": 2, "ladder": ["L0", "L1", "L2"], "top": [{"id": 18, "score": 3.6645}, {"id": 34, "score": 3.4035}]}
+{"ts": "2026-12-24T06:37:46.570", "stage": "jev", "n": 2, "round": "hop0", "scores": [{"id": 18, "p": null, "raw": "", "err": "empty_content(finish=length)"}, {"id": 34, "p": null, "raw": "", "err": "empty_content(finish=length)"}]}
+{"ts": "2026-12-24T06:37:46.570", "stage": "degraded", "reason": "judge_down:all 2 candidates unscored: empty_content(finish=length)", "mode": "pure_bm25"}
+{"ts": "2026-12-24T06:37:46.577", "stage": "judge_usage", "calls": 4, "errors": 2, "avg_latency_s": 0.226, "latencies": [0.218, 0.223, 0.231, 0.23]}

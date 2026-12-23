@@ -1,0 +1,778 @@
+{
+ "summary": {
+  "retrieval": "ladder",
+  "n_questions": 10,
+  "recall5_evidence_baseline": 0.5333,
+  "recall5_evidence_sag2": 0.6,
+  "delta": 0.0667,
+  "hop2": {
+   "first_hop_hit_initial_top10": 10,
+   "pairs_total": 13,
+   "pairs_recovered_by_expansion": 3,
+   "ratio": 0.2308,
+   "baseline_top5_second_hop_recall": 0.1538,
+   "sag2_final_second_hop_recall": 0.3846
+  },
+  "judge": {
+   "backend": "Judge",
+   "calls": 81,
+   "errors": 0,
+   "avg_latency_s": 0.002,
+   "degraded_questions": [],
+   "zero_expansion_questions": [
+    "C3",
+    "C6",
+    "C7",
+    "C8"
+   ]
+  },
+  "run_dir": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098"
+ },
+ "per_question": [
+  {
+   "qid": "C1",
+   "question": "星澜科技总部所在省份位于我国哪个区域?",
+   "hops": 3,
+   "gold": [
+    1,
+    2,
+    3
+   ],
+   "first_hop": [
+    1
+   ],
+   "second_hop_gold": [
+    2,
+    3
+   ],
+   "baseline_top5": [
+    85,
+    25,
+    26,
+    1
+   ],
+   "baseline_top5_texts": [
+    "华创电子的总部位于深圳市。",
+    "星澜科技的员工规模超过一万人。",
+    "星澜科技去年发布了新款办公软件。",
+    "星澜科技是一家总部位于杭州市的软件企业。"
+   ],
+   "sag2_top5": [
+    85,
+    86,
+    22,
+    38,
+    25
+   ],
+   "sag2_top5_texts": [
+    "华创电子的总部位于深圳市。",
+    "无锡市是著名的太湖之滨城市。",
+    "天阙酒店的旗舰店开在杭州市滨江区。",
+    "天阙酒店以江南园林风格著称。",
+    "星澜科技的员工规模超过一万人。"
+   ],
+   "sag2_initial_top10": [
+    85,
+    25,
+    26,
+    1
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    37,
+    38
+   ],
+   "new_candidates": 11,
+   "expansion_skipped": "",
+   "judge_calls": 15,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.003,
+    0.004,
+    0.004,
+    0.005,
+    0.001,
+    0.003,
+    0.003,
+    0.004,
+    0.002,
+    0.003,
+    0.003,
+    0.002,
+    0.002,
+    0.002,
+    0.001
+   ],
+   "recall5_baseline": 0.3333333333333333,
+   "recall5_sag2": 0.0,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C1.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     2,
+     false
+    ],
+    [
+     3,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C2",
+   "question": "云帆生物公司的创始人毕业于哪所大学?",
+   "hops": 2,
+   "gold": [
+    4,
+    5
+   ],
+   "first_hop": [
+    4
+   ],
+   "second_hop_gold": [
+    5
+   ],
+   "baseline_top5": [
+    50,
+    4
+   ],
+   "baseline_top5_texts": [
+    "浙江大学是教育部直属的全国重点大学。",
+    "云帆生物公司由创始人陈默于2016年创立。"
+   ],
+   "sag2_top5": [
+    50,
+    4,
+    39,
+    42,
+    5
+   ],
+   "sag2_top5_texts": [
+    "浙江大学是教育部直属的全国重点大学。",
+    "云帆生物公司由创始人陈默于2016年创立。",
+    "作家陈默出版了多部长篇小说。",
+    "演员陈默参演了一部古装剧。",
+    "陈默是浙江大学生命科学学院的2008届校友。"
+   ],
+   "sag2_initial_top10": [
+    50,
+    4
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 1,
+   "seed_ids": [
+    5,
+    39
+   ],
+   "new_candidates": 3,
+   "expansion_skipped": "",
+   "judge_calls": 5,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.001,
+    0.002,
+    0.002,
+    0.001,
+    0.002
+   ],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C2.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     5,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C3",
+   "question": "青崖山所在的市有什么别称?",
+   "hops": 2,
+   "gold": [
+    6,
+    7
+   ],
+   "first_hop": [
+    6
+   ],
+   "second_hop_gold": [
+    7
+   ],
+   "baseline_top5": [
+    7,
+    6
+   ],
+   "baseline_top5_texts": [
+    "丽水市山明水秀,素有“山水之地”的别称。",
+    "青崖山是浙江省的一座知名山峰,位于丽水市境内。"
+   ],
+   "sag2_top5": [
+    7,
+    6
+   ],
+   "sag2_top5_texts": [
+    "丽水市山明水秀,素有“山水之地”的别称。",
+    "青崖山是浙江省的一座知名山峰,位于丽水市境内。"
+   ],
+   "sag2_initial_top10": [
+    7,
+    6
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 0,
+   "seed_ids": [
+    6,
+    7
+   ],
+   "new_candidates": 0,
+   "expansion_skipped": "",
+   "judge_calls": 2,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.001,
+    0.002
+   ],
+   "recall5_baseline": 1.0,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C3.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     7,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C4",
+   "question": "银河轨道交通公司的创始人是哪里人?",
+   "hops": 3,
+   "gold": [
+    8,
+    9,
+    10
+   ],
+   "first_hop": [
+    8
+   ],
+   "second_hop_gold": [
+    9,
+    10
+   ],
+   "baseline_top5": [
+    4,
+    8,
+    29
+   ],
+   "baseline_top5_texts": [
+    "云帆生物公司由创始人陈默于2016年创立。",
+    "银河轨道交通公司由刘毅于2015年创办。",
+    "银河轨道交通公司承接了多条市域快线。"
+   ],
+   "sag2_top5": [
+    4,
+    9,
+    39,
+    41,
+    42
+   ],
+   "sag2_top5_texts": [
+    "云帆生物公司由创始人陈默于2016年创立。",
+    "刘毅出生并成长于银川市。",
+    "作家陈默出版了多部长篇小说。",
+    "歌手刘毅发行过三张专辑。",
+    "演员陈默参演了一部古装剧。"
+   ],
+   "sag2_initial_top10": [
+    4,
+    8,
+    29
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 1,
+   "seed_ids": [
+    5,
+    9
+   ],
+   "new_candidates": 6,
+   "expansion_skipped": "",
+   "judge_calls": 9,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.002,
+    0.001,
+    0.002,
+    0.002,
+    0.002,
+    0.003,
+    0.004,
+    0.001,
+    0.002
+   ],
+   "recall5_baseline": 0.3333333333333333,
+   "recall5_sag2": 0.3333333333333333,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C4.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     9,
+     true
+    ],
+    [
+     10,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C5",
+   "question": "青山新能源的主力车型在哪届车展上首次亮相?",
+   "hops": 2,
+   "gold": [
+    11,
+    12
+   ],
+   "first_hop": [
+    11
+   ],
+   "second_hop_gold": [
+    12
+   ],
+   "baseline_top5": [
+    11
+   ],
+   "baseline_top5_texts": [
+    "青山新能源公司的主力车型是“山水”系列电动车。"
+   ],
+   "sag2_top5": [
+    97,
+    39,
+    42,
+    11,
+    7
+   ],
+   "sag2_top5_texts": [
+    "长风汽车生产纯电动卡车。",
+    "作家陈默出版了多部长篇小说。",
+    "演员陈默参演了一部古装剧。",
+    "青山新能源公司的主力车型是“山水”系列电动车。",
+    "丽水市山明水秀,素有“山水之地”的别称。"
+   ],
+   "sag2_initial_top10": [
+    11
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    5,
+    39
+   ],
+   "new_candidates": 12,
+   "expansion_skipped": "",
+   "judge_calls": 13,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.001,
+    0.003,
+    0.002,
+    0.003,
+    0.002,
+    0.005,
+    0.005,
+    0.004,
+    0.003,
+    0.003,
+    0.001,
+    0.002,
+    0.002
+   ],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 0.5,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C5.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     12,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C6",
+   "question": "白塔食品集团的工厂所在城市以哪种名酒著称?",
+   "hops": 2,
+   "gold": [
+    13,
+    14
+   ],
+   "first_hop": [
+    13
+   ],
+   "second_hop_gold": [
+    14
+   ],
+   "baseline_top5": [
+    57,
+    38,
+    32,
+    31,
+    13
+   ],
+   "baseline_top5_texts": [
+    "成都的美食以辣味著称。",
+    "天阙酒店以江南园林风格著称。",
+    "白塔食品集团去年扩建了一条生产线。",
+    "白塔食品的产品出口到东南亚多个国家。",
+    "白塔食品集团在四川省宜宾市设有主要生产基地。"
+   ],
+   "sag2_top5": [
+    57,
+    38,
+    32,
+    31,
+    13
+   ],
+   "sag2_top5_texts": [
+    "成都的美食以辣味著称。",
+    "天阙酒店以江南园林风格著称。",
+    "白塔食品集团去年扩建了一条生产线。",
+    "白塔食品的产品出口到东南亚多个国家。",
+    "白塔食品集团在四川省宜宾市设有主要生产基地。"
+   ],
+   "sag2_initial_top10": [
+    57,
+    38,
+    32,
+    31,
+    13
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 0,
+   "seed_ids": [
+    13,
+    31
+   ],
+   "new_candidates": 0,
+   "expansion_skipped": "",
+   "judge_calls": 5,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.002,
+    0.001,
+    0.004,
+    0.001,
+    0.002
+   ],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 0.5,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C6.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     14,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C7",
+   "question": "蓝川药业研发中心所在的市位于哪个湖的南岸?",
+   "hops": 2,
+   "gold": [
+    15,
+    16
+   ],
+   "first_hop": [
+    15
+   ],
+   "second_hop_gold": [
+    16
+   ],
+   "baseline_top5": [
+    28,
+    15,
+    33
+   ],
+   "baseline_top5_texts": [
+    "云帆生物的主营业务是抗体药物研发。",
+    "蓝川药业的研究中心设在江苏省苏州市。",
+    "蓝川药业去年发布了新的招聘计划。"
+   ],
+   "sag2_top5": [
+    28,
+    15,
+    33
+   ],
+   "sag2_top5_texts": [
+    "云帆生物的主营业务是抗体药物研发。",
+    "蓝川药业的研究中心设在江苏省苏州市。",
+    "蓝川药业去年发布了新的招聘计划。"
+   ],
+   "sag2_initial_top10": [
+    28,
+    15,
+    33
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 0,
+   "seed_ids": [
+    15,
+    28
+   ],
+   "new_candidates": 0,
+   "expansion_skipped": "",
+   "judge_calls": 3,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.002,
+    0.001,
+    0.002
+   ],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 0.5,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C7.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     16,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C8",
+   "question": "乌镇影业的摄影棚基地所在地是哪类著名城市?",
+   "hops": 2,
+   "gold": [
+    18,
+    19
+   ],
+   "first_hop": [
+    18
+   ],
+   "second_hop_gold": [
+    19
+   ],
+   "baseline_top5": [
+    18,
+    34
+   ],
+   "baseline_top5_texts": [
+    "乌镇影业的摄影棚基地坐落在浙江省绍兴市。",
+    "乌镇影业投资拍摄了多部古装电影。"
+   ],
+   "sag2_top5": [
+    18,
+    34
+   ],
+   "sag2_top5_texts": [
+    "乌镇影业的摄影棚基地坐落在浙江省绍兴市。",
+    "乌镇影业投资拍摄了多部古装电影。"
+   ],
+   "sag2_initial_top10": [
+    18,
+    34
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 0,
+   "seed_ids": [
+    18,
+    34
+   ],
+   "new_candidates": 0,
+   "expansion_skipped": "",
+   "judge_calls": 2,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.001,
+    0.002
+   ],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 0.5,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C8.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     19,
+     false
+    ]
+   ]
+  },
+  {
+   "qid": "C9",
+   "question": "云梦互联网公司的数据中心位于哪个自治区?",
+   "hops": 2,
+   "gold": [
+    20,
+    21
+   ],
+   "first_hop": [
+    20
+   ],
+   "second_hop_gold": [
+    21
+   ],
+   "baseline_top5": [
+    20,
+    35,
+    36
+   ],
+   "baseline_top5_texts": [
+    "云梦互联网公司在乌鲁木齐市运营着其西部数据中心。",
+    "云梦互联网公司在北京设有分公司。",
+    "云梦互联网公司的月活跃用户超过五千万。"
+   ],
+   "sag2_top5": [
+    67,
+    21,
+    66,
+    20,
+    35
+   ],
+   "sag2_top5_texts": [
+    "乌鲁木齐的葡萄干很有名。",
+    "乌鲁木齐市是新疆维吾尔自治区的首府。",
+    "乌鲁木齐市有天山国际机场。",
+    "云梦互联网公司在乌鲁木齐市运营着其西部数据中心。",
+    "云梦互联网公司在北京设有分公司。"
+   ],
+   "sag2_initial_top10": [
+    20,
+    35,
+    36
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    12,
+    56
+   ],
+   "new_candidates": 5,
+   "expansion_skipped": "",
+   "judge_calls": 8,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.002,
+    0.002,
+    0.002,
+    0.003,
+    0.002,
+    0.004,
+    0.002,
+    0.001
+   ],
+   "recall5_baseline": 0.5,
+   "recall5_sag2": 1.0,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C9.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     21,
+     true
+    ]
+   ]
+  },
+  {
+   "qid": "C10",
+   "question": "天阙酒店旗舰店所在区旁的河流,是哪个省最大的河流?",
+   "hops": 3,
+   "gold": [
+    22,
+    23,
+    24
+   ],
+   "first_hop": [
+    22
+   ],
+   "second_hop_gold": [
+    23,
+    24
+   ],
+   "baseline_top5": [
+    24,
+    22
+   ],
+   "baseline_top5_texts": [
+    "钱塘江是浙江省最大的河流。",
+    "天阙酒店的旗舰店开在杭州市滨江区。"
+   ],
+   "sag2_top5": [
+    24,
+    22,
+    85,
+    86,
+    72
+   ],
+   "sag2_top5_texts": [
+    "钱塘江是浙江省最大的河流。",
+    "天阙酒店的旗舰店开在杭州市滨江区。",
+    "华创电子的总部位于深圳市。",
+    "无锡市是著名的太湖之滨城市。",
+    "钱塘江流域的径流量很大。"
+   ],
+   "sag2_initial_top10": [
+    24,
+    22
+   ],
+   "sag2_degraded": false,
+   "expansion_rounds": 2,
+   "seed_ids": [
+    26,
+    43
+   ],
+   "new_candidates": 17,
+   "expansion_skipped": "",
+   "judge_calls": 19,
+   "judge_errors": 0,
+   "judge_latencies": [
+    0.002,
+    0.001,
+    0.002,
+    0.003,
+    0.003,
+    0.003,
+    0.001,
+    0.003,
+    0.002,
+    0.004,
+    0.001,
+    0.002,
+    0.002,
+    0.002,
+    0.002,
+    0.004,
+    0.003,
+    0.002,
+    0.002
+   ],
+   "recall5_baseline": 0.6666666666666666,
+   "recall5_sag2": 0.6666666666666666,
+   "elapsed_s": 0.1,
+   "audit": "/home/lhy/.hermes/cache/scratch/judge-eval/runs-const/20261224-063722-999210-e38098/audit_C10.jsonl",
+   "first_hop_in_initial_top10": true,
+   "second_hop_pairs": [
+    [
+     23,
+     false
+    ],
+    [
+     24,
+     false
+    ]
+   ]
+  }
+ ],
+ "fingerprint": "d9ca50e5972a03d5c26d8099c9d15d1aad0d3da9f46933fe9905606b9c3d8aea"
+}

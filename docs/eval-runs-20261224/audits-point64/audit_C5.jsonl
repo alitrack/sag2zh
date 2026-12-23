@@ -1,0 +1,12 @@
+{"ts": "2026-12-24T06:37:41.526", "stage": "meta", "mode": "eval", "question": "青山新能源的主力车型在哪届车展上首次亮相?", "qid": "C5"}
+{"ts": "2026-12-24T06:37:41.662", "stage": "ladder", "level": "L0", "query": "青山 新能源 的 主力 车型 在 哪届 车展 上 首次 亮相", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:41.662", "stage": "ladder", "level": "L1", "query": "青山 新能源 主力 车型 车展 首次 亮相", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:41.663", "stage": "ladder", "level": "L2", "query": "主力 车型", "hits": 1, "hit_ids": [11]}
+{"ts": "2026-12-24T06:37:41.663", "stage": "baseline_final", "top5": [11], "top10": [11]}
+{"ts": "2026-12-24T06:37:41.813", "stage": "ladder", "level": "L0", "query": "青山 新能源 的 主力 车型 在 哪届 车展 上 首次 亮相", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:41.813", "stage": "ladder", "level": "L1", "query": "青山 新能源 主力 车型 车展 首次 亮相", "hits": 0, "hit_ids": []}
+{"ts": "2026-12-24T06:37:41.814", "stage": "ladder", "level": "L2", "query": "主力 车型", "hits": 1, "hit_ids": [11]}
+{"ts": "2026-12-24T06:37:41.814", "stage": "initial", "n_hits": 1, "ladder": ["L0", "L1", "L2"], "top": [{"id": 11, "score": 3.4769}]}
+{"ts": "2026-12-24T06:37:42.218", "stage": "jev", "n": 1, "round": "hop0", "scores": [{"id": 11, "p": null, "raw": "", "err": "empty_content(finish=length)"}]}
+{"ts": "2026-12-24T06:37:42.218", "stage": "degraded", "reason": "judge_down:all 1 candidates unscored: empty_content(finish=length)", "mode": "pure_bm25"}
+{"ts": "2026-12-24T06:37:42.223", "stage": "judge_usage", "calls": 2, "errors": 1, "avg_latency_s": 0.202, "latencies": [0.201, 0.202]}
