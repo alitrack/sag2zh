@@ -16,6 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -78,6 +79,31 @@ class _MessySSEAskHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
         self.wfile.flush()
         # 不发 [DONE], 直接结束 → 连接关闭(EOF)终止
+
+    def log_message(self, *a):
+        pass
+
+
+class _CapturingSSEAskHandler(BaseHTTPRequestHandler):
+    """引用别名取证: 记录收到的 user 消息(提示词), 回一段含已知 [c1] 与
+    未知 [c9] 引用的答案——一次请求同时钉死提示词侧与答案侧契约。"""
+
+    last_prompt = None
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(n))
+        _CapturingSSEAskHandler.last_prompt = body["messages"][-1]["content"]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        for c in ["依据 [c1] 回答", "，另提 [c9]。"]:
+            data = json.dumps({"choices": [{"delta": {"content": c}}]})
+            self.wfile.write(f"data: {data}\n\n".encode())
+            self.wfile.flush()
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
 
     def log_message(self, *a):
         pass
@@ -168,6 +194,9 @@ def test_stream_protocol(kb, sse_ask):
         refs = events[0]
         assert refs["citations"] and all(
             set(c) >= {"n", "path", "offset", "doc_id"} for c in refs["citations"])
+        # 引用别名(P1): 每条 citation 带 ref 锚(c1..cN)且唯一
+        assert all(c["ref"] == f"c{c['n']}" for c in refs["citations"])
+        assert len({c["ref"] for c in refs["citations"]}) == len(refs["citations"])
         assert refs["retrieval"]["mode"].startswith("fast(")
         # 增量拼接 == complete.answer
         deltas = "".join(e["delta"] for e in events if e["event"] == "answer")
@@ -274,6 +303,46 @@ def test_stream_protocol_robustness(kb):
             deltas = "".join(e["delta"] for e in events if e["event"] == "answer")
             assert deltas == FULL_ANSWER
             assert events[-1]["answer"] == FULL_ANSWER
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+    finally:
+        srv.shutdown()
+
+
+def test_alias_protocol(kb):
+    # 引用别名(P1)两侧契约, 一次请求钉死:
+    # - 提示词侧: 证据块头是 [cN] + basename, path@offset 不进模型上下文;
+    # - 答案侧: 未知 [cN] 剥除(fail-closed), 已知保留为锚点;
+    # - citations 侧: 每条带 ref 锚。
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _CapturingSSEAskHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ask_base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    try:
+        port = free_port()
+        proc = _start_serve(kb, port, ask_base)
+        base = f"http://127.0.0.1:{port}"
+        try:
+            _wait_health(base)
+            q = urllib.parse.quote("SEED 记载")
+            with urllib.request.urlopen(f"{base}/ask?stream=1&q={q}&k=3",
+                                        timeout=60) as resp:
+                events = _read_sse(resp)
+            prompt = _CapturingSSEAskHandler.last_prompt
+            assert prompt is not None
+            assert "[c1]" in prompt and "doc000.md" in prompt
+            # 取证硬断言(语料无关): 偏移定位串/嵌套全路径/绝对路径前缀
+            # 不进模型上下文——不依赖语料里是否含 @
+            for c in events[0]["citations"]:
+                assert f"@{c['offset']}" not in prompt
+                if c["path"] != Path(c["path"]).name:
+                    assert c["path"] not in prompt
+            assert str(kb.parent) not in prompt
+            final = events[-1]
+            assert "[c1]" in final["answer"]         # 已知引用保留
+            assert "[c9]" not in final["answer"]     # 未知引用剥除(fail-closed)
+            assert final["stripped_refs"] == 1       # 剥除计数可观测
+            assert events[0]["citations"][0]["ref"] == "c1"
         finally:
             proc.terminate()
             proc.wait(timeout=10)

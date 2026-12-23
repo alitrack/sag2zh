@@ -4,7 +4,7 @@
 对标 SAG-Wiki(sag2zh 引擎的产品化): 加文件夹→本地索引(零 LLM, 毫秒级)→
   search  快速搜索: BM25 回退阶梯(零 LLM)
   deep    深度搜索: SAG2 多跳(扩展词 + JEV 裁判, 需 LLM 端点)
-  ask     Q&A: 检索→LLM 作答, 带 [n] 引文(path+offset;offset 指向抽取正文)
+  ask     Q&A: 检索→LLM 作答, 带 [cN] 引文别名(fail-closed; path@offset 只在服务端)
   serve   HTTP API(agent/远端共享同一索引)
   remote  瘦客户端(本机无 tantivy 扩展时, 访问远端 serve)
   info    库状态
@@ -94,7 +94,7 @@ JUDGE_SYS = ("你是多跳检索裁判。只输出一个 0 到 1 之间的数字
              "回答其中部分子问题或提供推理链所需的新实体/新关系/新数字=0.5~0.9;"
              "无关=0。复合问题(含多个子问题)下,段落只要对任一部分有用就应有分。")
 ASK_SYS = ("你是本地知识库问答引擎。只依据下方编号证据段回答问题;"
-           "引用处标注 [n] 对应证据编号; 证据不足时明确说明, 不要用外部知识补全。")
+           "引用处标注 [c1]/[c2] 这样的证据标签; 证据不足时明确说明, 不要用外部知识补全。")
 # strict 变体: 逐证据核对 + 专名/数字逐字。benchmark e 臂(同检索, 仅此 prompt 不同):
 # 30 题 4.57 vs 默认 4.47(净+0.10), 修好"答不全/过度自信"类(q15/q16/q17/q19),
 # 但"证据块本身误导"类会锁死在错块上(q00 2→1)——故 opt-in, 语料偏精确词时开。
@@ -102,7 +102,7 @@ ASK_SYS_STRICT = ("你是本地知识库问答引擎。只依据下方编号证�
                   "回答前先逐条核对每个证据段实际陈述了什么, 严格区分'证据段明确写出的'与'你自己推断的'。\n"
                   "专有名词/组件名/数字/版本号/端口必须与证据段逐字一致, 证据段没有提到的不要补; "
                   "不要用某个证据段里的词去解释另一个证据段的主题。\n"
-                  "引用处标注 [n] 对应证据编号; 证据不足时明确说明缺什么, 不要用外部知识补全。")
+                  "引用处标注 [c1]/[c2] 这样的证据标签; 证据不足时明确说明缺什么, 不要用外部知识补全。")
 
 
 def _kb_paths(kb_dir: str) -> dict:
@@ -1047,9 +1047,10 @@ def ask_stream(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
         raise KBError("ASK_BASE_URL/ASK_MODEL(或 JUDGE_*) 未设置, 无法作答")
     recs = (hybrid_search(kb_dir, question, k, con=con, neighbor=neighbor)
             if hybrid else fast_search(kb_dir, question, k, con=con))
-    citations = [{"n": i, "path": x["path"], "offset": x["offset"],
-                  "doc_id": x["doc_id"]}
+    citations = [{"n": i, "ref": f"c{i}", "path": x["path"],
+                  "offset": x["offset"], "doc_id": x["doc_id"]}
                  for i, x in enumerate(recs["results"], 1)]
+    valid_refs = {c["ref"] for c in citations}
     retrieval = {"mode": recs["mode"], "n_hits": recs["n_hits"]}
     yield {"event": "references", "citations": citations, "retrieval": retrieval}
     if not recs["results"]:
@@ -1058,8 +1059,11 @@ def ask_stream(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
         return
     blocks = []
     for i, r in enumerate(recs["results"], 1):
-        blocks.append(f"[{i}] ({r['path']}@{r['offset']})\n{r['text'][:1500]}")
-    user = "证据段:\n\n" + "\n\n".join(blocks) + f"\n\n问题:{question}\n\n请回答(引用标注 [n])。"
+        # 引用别名(P1): 提示词只携带 [cN] 标签 + basename——path@offset 不进
+        # 模型上下文(模型复述高熵字符串必篡改, WeKnora 同款教训), 权威锚点只在
+        # 服务端 citations 表里。
+        blocks.append(f"[c{i}] ({Path(r['path']).name})\n{r['text'][:1500]}")
+    user = "证据段:\n\n" + "\n\n".join(blocks) + f"\n\n问题:{question}\n\n请回答(引用标注 [cN])。"
     parts: list[str] = []
     r = None
     try:
@@ -1108,10 +1112,24 @@ def ask_stream(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
             except Exception:  # noqa: BLE001
                 pass
     answer = "".join(parts).strip()
+    # 引用别名 fail-closed(P1): 未知 [cN] 标签从正文剥除——前端/消费方只认
+    # citations 表里的 ref; 正文里出现的任何 path/offset 字样自此只是普通文本。
+    # 豁免面: [c1x]/全角/嵌套等非严格形态不匹配, 原样留在正文(无定位能力)。
+    # 剥除后正文为空 → 下方空答案错误(模型输出全是编造引用时请求失败,
+    # fail-closed 的自然延伸, 有意为之)。
+    _stripped = {"n": 0}
+
+    def _strip(m):
+        if m.group(1) in valid_refs:
+            return m.group(0)
+        _stripped["n"] += 1
+        return ""
+
+    answer = re.sub(r"\[(c\d+)\]", _strip, answer)
     if not answer:
         raise KBError("作答端点返回空答案")
     yield {"event": "complete", "answer": answer, "citations": citations,
-           "retrieval": retrieval}
+           "retrieval": retrieval, "stripped_refs": _stripped["n"]}
 
 
 def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,

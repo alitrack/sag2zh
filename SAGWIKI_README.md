@@ -7,7 +7,7 @@ Recall@5 0.967 已验证）。一个命令把任意文件夹变成可搜索的�
 |---|---|---|---|
 | 快速搜索 | `search` | BM25 回退阶梯（L0 token-AND → L1 去停用 → L2 逐词 sumBM25+RRF → L3 最稀有词），毫秒级 | 无 |
 | 深度搜索 | `deep` | SAG2 多跳：阶梯检索 → JEV 裁判判分 → TF-IDF 扩展词 → 新候选 → 再判分（最多 2 跳） | 裁判 |
-| Q&A | `ask` | 检索 top-k 证据段 → LLM 只依据证据段作答，[n] 引文 = path@字符偏移（偏移指向**抽取后的正文**，不是原文件字节位置） | 答案 |
+| Q&A | `ask` | 检索 top-k 证据段 → LLM 只依据证据段作答，**[cN] 引用别名**（citations 表 `ref` 锚 + path@字符偏移；path@offset 不进模型上下文，未知 [cN] 从正文剥除） | 答案 |
 | 服务 | `serve` | HTTP API（/health /search /deep /ask），agent 与远端共享同一索引 | 视端点 |
 | 瘦客户端 | `remote` | 本机无 tantivy 扩展时，访问远端 serve | — |
 
@@ -72,6 +72,11 @@ event: complete     完整回执: answer/citations/retrieval(与非流式返回�
 text/event-stream）时自动回退为单增量（答案一次性）。
 传输语义：SSE 响应走 HTTP/1.0 + `Connection: close`——连接随流关闭，客户端
 不应期望 Keep-Alive，以 `complete` 事件为逻辑终点、EOF 为传输终点。
+
+**引用别名（P1，cN fail-closed）**：citations 每条带 `ref`（c1..cN）锚；提示词
+里证据块只有 `[cN] (basename)`——**path@offset 不进模型上下文**；答案正文的
+未知 `[cN]` 剥除（fail-closed），已知保留为前端角标锚点；正文里的 path/offset
+字样只是普通文本，权威定位只在服务端 citations 表。
 **单库单写连接**：serve 运行时持有 `wiki.duckdb` 写锁，本地 `search/info/emb/build`
 会报“库被其他进程占用”。此时用 `remote`/HTTP 接口，或先停 serve；这是 DuckDB
 文件锁语义，不是 bug。
@@ -102,7 +107,8 @@ chunk_id 稳定（emb 向量/审计引用不失效），terms df 同步增量重
 - `search "DuckDB 向量检索 HNSW 怎么持久化"` → top-4 全部命中替换评审的 HNSW 持久化段落
 - `deep "DuckDB 替换 PostgreSQL 做知识图谱存储, 结论和风险是什么"` → 32s，JEV 裁判 0.9 判分，
   hop1 扩展词 `ml`/`edges` 把 GraphRAG 段落带进 top5
-- `ask` → 带 [n] 引文（path@offset）作答；证据不足时如实说"证据段未提及"，不臆造
+- `ask` → 带 [cN] 引用别名作答（citations 的 `ref` 锚，path@offset 服务端持有；
+  未知 [cN] 剥除）；证据不足时如实说"证据段未提及"，不臆造
 - serve 8770：/search 2ms，/ask 15s（含 LLM 生成），连续请求稳定
 
 ## 增量索引实测（2026-12-23，WSL / DuckDB 2.0.1 / tantivy v0.6.0-dev / 合成语料）
