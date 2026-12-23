@@ -117,6 +117,24 @@ df 表/查询分词/扩展词原走 python-jieba，索引侧一直是扩展内 j
 - `sagwiki.py` 不再 import jieba；依赖彻底瘦身待 sag_core 惰性化（sag2zh
   翻译管线仍用 python-jieba）。
 
+## listwise 批判（P2，2026-12-23）
+deep 的 JEV 裁判原为逐候选一次 HTTP（线程池并发，但请求条数 = 候选数）；现在
+wiki 侧 Judge 覆写 `score_many` 为批量批判——`JUDGE_BATCH`（默认 8）个候选
+一次调用，请求条数 ≈ ceil(N/B)：
+- **收益**：一次 prefill 摊薄 N 次的问题重写；小推理池（如 5-slot vLLM）上
+  请求数是 503/排队的直接来源，批量把每 stage 的请求从 ~10 条压到 1-2 条。
+- **fail-closed**：批调用任何失败（网络/5xx/JSON 数组不可解析/长度不符）→
+  **整批回退逐条**，不部分信任数组里的个别项；逐条回退带 review #10 的单候选
+  隔离（毒候选只毒死自己，jev=None 沉底），全败才走降级语义（F2 不变）。
+- **审计/用量口径不变**：jev 记录仍是候选级（n/n_err/scores）；judge.calls
+  是请求级——200 的批调用计 1（含解析失败的批），异常计 errors。**失败批的
+  瞬时放大**：一批失败会计 1（批量）+ 至多 B（逐条回退）次请求——对比
+  pointwise 基线的"请求条数下降"度量时须把失败批排除（干净批才是收益项）。
+- 环境变量：`JUDGE_LISTWISE=0` 整体关闭回旧逐条口径；`JUDGE_BATCH` 调批大小。
+- 边界：合成假裁判（毫秒级）上只能验证请求数下降（实测 hop0+hop1 共 11 候选
+  3 次请求 vs 逐条 11 次）；真实端点的端到端延迟收益需真实裁判端点实测，
+  属 P2 真实语料基准的范围。
+
 ## 库结构（<kb_dir>/）
 - `wiki.duckdb` — `chunks(chunk_id, path, "offset", "length", body)` + `terms(term, df)` + `meta`
 - `index/wiki/` — tantivy 持久索引（mmap 目录，中文 jieba-rs 分词）

@@ -88,6 +88,22 @@ JUDGE_SYS = ("你是多跳检索裁判。只输出一个 0 到 1 之间的数字
              "表示候选段落对回答该问题的相关程度:直接回答=1;"
              "回答其中部分子问题或提供推理链所需的新实体/新关系/新数字=0.5~0.9;"
              "无关=0。复合问题(含多个子问题)下,段落只要对任一部分有用就应有分。")
+
+# P2 listwise 批判: deep 的裁判请求从 ~N 次降到 ceil(N/JUDGE_BATCH) 次
+# (一次 prefill; 小推理池上显著少撞 503)。失败整批回退父类逐条——毒候选
+# 隔离语义不变(逐条 score 只毒死自己)。JUDGE_LISTWISE=0 整体关闭回旧路径。
+_LISTWISE = os.environ.get("JUDGE_LISTWISE", "1").strip() != "0"
+JUDGE_BATCH = max(1, int(os.environ.get("JUDGE_BATCH", "8") or 8))
+
+JUDGE_SYS_LISTWISE = (
+    "你是多跳检索裁判。输入是问题与编号候选段落列表; 只输出一个 JSON 数组,"
+    "不要输出任何其他文字。数组长度必须等于候选段落数, 第 i 项是第 i 个候选"
+    "段落对回答该问题的相关程度, 0 到 1 之间的数字。评分口径:直接回答=1;"
+    "回答其中部分子问题或提供推理链所需的新实体/新关系/新数字=0.5~0.9;"
+    "无关=0。复合问题(含多个子问题)下,段落只要对任一部分有用就应有分。"
+    # 评分锚点与 pointwise JUDGE_SYS 逐字对齐(同尺度/同复合问题规则)——
+    # 两模式的分数分布可比, 审计横向对照不受模式切换污染(review 意见)。
+)
 ASK_SYS = ("你是本地知识库问答引擎。只依据下方编号证据段回答问题;"
            "引用处标注 [c1]/[c2] 这样的证据标签; 证据不足时明确说明, 不要用外部知识补全。")
 # strict 变体: 逐证据核对 + 专名/数字逐字。benchmark e 臂(同检索, 仅此 prompt 不同):
@@ -683,14 +699,105 @@ def _build_user(question: str, passage: str, context: str) -> str:
     return user
 
 
+def _build_user_listwise(question: str, items: list[dict], context: str) -> str:
+    """listwise user 模板: 编号候选段, 段文本与 pointwise 同源不截断。"""
+    parts = [f"问题:{question}",
+             "本题可能需要把多个段落依次串联(例如“A在X市”+“X市在Y省”)。"
+             "候选段落只要提供了问题本身尚未包含的新实体或新关系,"
+             "就是对推理链必需的。"]
+    for i, it in enumerate(items, 1):
+        parts.append(f"[{i}] {it['text']}")
+    if context:
+        parts.append(f"已选上下文:{context}")
+    parts.append(f"共 {len(items)} 个候选段落, 请输出 {len(items)} 个数字的 JSON 数组"
+                 "(第 i 项对应候选 [i])。")
+    return "\n\n".join(parts)
+
+
 class Judge(_CoreJudge):
     """薄壳: 绑定本侧端点 + prompt; 机制(重试/解析/范围校验/计数锁/JudgeDown)
     在 sag_core.Judge(review P2-10)。行为差异仅一处: 网络挂(2 次重试后)现抛
     JudgeDown 而非裸异常——调用侧 except Exception 同样捕获, 隔离/降级语义不变,
-    仅审计 err 字符串前缀变化。"""
+    仅审计 err 字符串前缀变化。
+
+    P2 listwise: score_many 覆写为批量裁判(JUDGE_BATCH 一批)。任何失败
+    (网络/5xx/不可解析/长度不符)整批回退父类逐条——fail-closed, 不部分信任
+    数组里的个别项; 毒候选隔离语义不变; 端点死透时逐条路径照旧抛 JudgeDown
+    (降级语义不变)。JUDGE_LISTWISE=0 关闭(score_pool 直接走逐条线程池)。"""
 
     def __init__(self, url: str, model: str):
         super().__init__(url, model, JUDGE_SYS, _build_user, api_key=LLM_API_KEY)
+        self.batch = _LISTWISE   # score_pool 的批量通道开关
+
+    def score_many(self, question: str, items: list[dict], context: str = ""):
+        if not self.batch or not items:
+            return super().score_many(question, items, context)
+        out: list[dict] = []
+        for s in range(0, len(items), JUDGE_BATCH):
+            chunk = items[s:s + JUDGE_BATCH]
+            scored = self._listwise_once(question, chunk, context)
+            if scored is None:   # 整批回退逐条(fail-closed, 单候选隔离)
+                out.extend(self._pointwise_fallback(question, chunk, context))
+            else:
+                out.extend(scored)
+        return out
+
+    def _pointwise_fallback(self, question: str, chunk: list[dict],
+                            context: str) -> list[dict]:
+        """整批回退的逐条判分: 与 score_pool 逐条路径同款隔离语义(review #10)
+        ——单候选失败(网络挂/不可解析)记 jev=None 继续, 不拖垮整轮; 只有
+        直接调 score_many 的调用方才需要 JudgeDown 冒泡(score_pool 的批量
+        分支自己会接)。父类 score_many 不带这层隔离, 不能用作回退。"""
+        out = []
+        for it in chunk:
+            try:
+                p, raw, err = self.score(question, it["text"], context)
+                out.append({"id": it["id"], "jev": p, "raw": raw, "err": err})
+            except JudgeDown as e:
+                out.append({"id": it["id"], "jev": None, "raw": "",
+                            "err": f"judge_down:{e}"})
+            except Exception as e:  # noqa: BLE001
+                out.append({"id": it["id"], "jev": None, "raw": "",
+                            "err": f"{type(e).__name__}:{e}"})
+        return out
+
+    def _listwise_once(self, question: str, chunk: list[dict],
+                       context: str) -> list[dict] | None:
+        """一批一次调用; 成功返回 [{id,jev,raw,err:None}], 任何失败返回 None
+        (调用方整批回退逐条)。计数与父类同款: 200 记 calls(+延迟), 异常记
+        errors——审计用量口径不变。"""
+        user = _build_user_listwise(question, chunk, context)
+        t0 = time.time()
+        try:
+            payload = {"model": self.model,
+                       "messages": [
+                           {"role": "system", "content": JUDGE_SYS_LISTWISE},
+                           {"role": "user", "content": user}],
+                       "temperature": 0, "max_tokens": self.max_tokens}
+            payload.update(self.extra_body)
+            r = requests.post(
+                self.url, json=payload, headers=self._headers(),
+                timeout=self.timeout, proxies={"http": None, "https": None})
+            r.raise_for_status()
+            raw = r.json()["choices"][0]["message"].get("content") or ""
+        except Exception:  # noqa: BLE001 — 网络/5xx: 回退逐条(毒候选可能撞 500,
+            # 逐条把失败隔离到单候选; 端点死透时逐条照旧 JudgeDown)
+            with self._lock:
+                self.errors += 1
+            return None
+        with self._lock:
+            self.calls += 1
+            self.latencies.append(time.time() - t0)
+        try:
+            arr = json.loads(raw.strip())
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not (isinstance(arr, list) and len(arr) == len(chunk)
+                and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                        and 0 <= x <= 1 for x in arr)):
+            return None
+        return [{"id": it["id"], "jev": float(x), "raw": raw, "err": None}
+                for it, x in zip(chunk, arr)]
 
 
 def split_subquestions(question: str) -> list[str]:

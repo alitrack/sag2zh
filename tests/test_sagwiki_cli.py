@@ -275,8 +275,11 @@ def test_deep_subq_judge_stats_accumulated(kb):
     # N-P1-1(双路收敛): 复合问题拆子问题后, 每子问各建独立 Judge;
     # 旧实现 res["judge"] 只取首个子问的 calls/errors → 少计 (N-1) 个子问。
     # 复合问题(4 子问, 逗号分隔)必须报累加值, 且 mode 的 partial 判定看全体。
+    # (本测试锁 pointwise 计数口径——JUDGE_LISTWISE=0; listwise 口径见
+    #  test_listwise_judge.py, 两模式都要保住"跨子问累加"不变量。)
     q = "SEED 记载，zorkmid，plumbum，补充说明"   # split_subquestions → 4 子问
-    r = run_cli("sagwiki.py", ["deep", str(kb), q, "--k", "5", "--json"])
+    r = run_cli("sagwiki.py", ["deep", str(kb), q, "--k", "5", "--json"],
+                env={"JUDGE_LISTWISE": "0"})
     assert r.returncode == 0, r.stderr
     res = json.loads(r.stdout)
     assert res["mode"].startswith("deep(sag2,subq")

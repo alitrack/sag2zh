@@ -18,6 +18,7 @@
 """
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -49,6 +50,31 @@ class _JudgeHandler(BaseHTTPRequestHandler):
             self.send_response(500)
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        sys_prompt = (body["messages"][0].get("content", "")
+                      if body["messages"] else "")
+        if "JSON 数组" in sys_prompt:
+            # listwise(P2): 按 [i] 编号切候选段——段边界是下一个编号标记或
+            # 尾部说明(块文本自身可含 \n\n, 不能在首个空行截断), 逐段同规则
+            # 判分, 回 JSON 数组。FAILME 段→整批 500(毒候选触发批回退);
+            # GARBAGE 段→非数字项(严格解析失败→整批回退); SEED 段→1, 其余→0。
+            segs = re.split(r"(?m)^\[\d+\] ", content)[1:]
+            segs = [re.split(r"\n\n(已选上下文:|共 \d+ 个候选段落)", s)[0]
+                    for s in segs]
+            if any("FAILME" in p for p in segs):
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            ans = json.dumps(
+                ["x" if "GARBAGE" in p else (1 if "SEED" in p else 0)
+                 for p in segs])
+            out = json.dumps({"choices": [{"message": {"content": ans}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
             return
         passage = ""
         if "候选段落:" in content:
