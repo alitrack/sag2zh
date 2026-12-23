@@ -19,7 +19,8 @@ Recall@5 0.967 已验证）。一个命令把任意文件夹变成可搜索的�
 降级语义为本侧刻意分叉，留在 `sagwiki.py`（分叉理由见 `sag_core.py` 头注）。
 
 ## 依赖
-- Python venv（uv 建）：`duckdb==1.5.6` + `jieba` + `requests`
+- Python venv（uv 建）：`duckdb` + `requests`（**分词统一后 sagwiki 不再调用 python-jieba**
+  ——见「分词统一」；`jieba` 仅 sag2zh 翻译管线仍用，`import sag_core` 链会加载它）
 - **duckdb-tantivy 扩展 v0.3.0 或 v0.4.x**（本地构建，未签名，`allow_unsigned_extensions` 加载）
   - 源码：`~/ws/duckdb-tantivy`（v0.3.0 持久命名索引）
   - **v0.4.1+ 改了 CJK 查询语义**：无空格中文串会被预切成 `(t1 OR t2 ...)`，v0.3.0 是 phrase。
@@ -93,7 +94,28 @@ chunk_id 稳定（emb 向量/审计引用不失效），terms df 同步增量重
 已知边界：增量后 BM25 分数与全量重建存在 **tombstone 统计残留级偏差**（实测
 ~4%：tantivy 合并清掉死文档前 fieldnorm 统计含 tombstone；排序语义等价），
 需要逐位精确分数时 `--full`。全量重建遇到增量残留目录被扩展守卫拒绝时，会
-删除自有索引目录后重试一次。
+删除自有索引目录后重试一次（扩展 v0.6.0-dev 起守卫已认 `.del` 墓碑文件，该
+兜底主要服务旧版扩展二进制）。
+
+## 分词统一（P1，2026-12-23）
+df 表/查询分词/扩展词原走 python-jieba，索引侧一直是扩展内 jieba-rs——两侧
+词表"略有差异"是旧已知限制。现在三者全部改走扩展内 SQL `tokenize`（与索引
+**同一分析器**），一致性由构造保证：
+- **查询侧**：回退阶梯 L0/L1/L2 的 token 与 deep 扩展词 TF-IDF 都来自
+  `tokenize(text, 'chinese')`（`sql_tokens`，走既有 DB 连接/锁代理）。
+- **df 侧**：`terms` 表由一条 SQL 批算（`unnest(tokenize(body))` + GROUP BY），
+  全量重算从逐块 Python 循环变成单查询。
+- **迁移**：`meta['df_tokenizer']` 记录分词器标识；旧库（python-jieba 时代的
+  df）下次增量构建自动全量重算 df（不动索引，秒级）。
+- 实测两侧词表在常规语料逐词一致（32 组对照零分歧；jieba-rs 输出已小写/去
+  标点，L0 token-AND 语义不变，139 测试全绿）。
+- 已知边界：df 批算一次过全表，极端库（大量 >1000 字符连续 CJK 块）可能触发
+  扩展 tokenize 的单批百万元素上限——报错原文
+  `tokenize: total output exceeds 1,000,000 elements per call; process smaller batches`
+  （与 src/lib.rs:2867 逐字一致；响亮失败，扩展测试
+  tokenize_overflow_is_error_not_silent_null 钉死），此类语料属 CHUNK_MAX 硬切的罕见形态。
+- `sagwiki.py` 不再 import jieba；依赖彻底瘦身待 sag_core 惰性化（sag2zh
+  翻译管线仍用 python-jieba）。
 
 ## 库结构（<kb_dir>/）
 - `wiki.duckdb` — `chunks(chunk_id, path, "offset", "length", body)` + `terms(term, df)` + `meta`
@@ -137,7 +159,8 @@ chunk_id 稳定（emb 向量/审计引用不失效），terms df 同步增量重
    不在雷区；锁内串行（emb 重建的跨进程窗口为已知接受）。
 4. **"最稀有 top2 词" 启发在小语料失效**（df=5 的"主要"盖过 df=160/337 的 "duckdb"）
    → L2 改为全部非停用内容词逐词检索 + sumBM25 主排序 + RRF tie-break。
-5. **jieba 的 "Prefix dict" 提示打到 stdout** 污染 `--json` 输出 → `jieba.setLogLevel(ERROR)`。
+5. **jieba 的 "Prefix dict" 提示打到 stdout** 污染 `--json` 输出 → `jieba.setLogLevel(ERROR)`（现仅
+   sag2zh 需要；sagwiki 已不 import jieba，分词在扩展内完成）。
 6. **build 幂等**：中途失败（如 LOAD 挂）会留半数据；重跑时必须先删 added/changed 的旧块，
    否则 3× 重复块（1011 vs 337 的教训）。另（review #12）：build 跨 DB/索引目录/manifest
    三个存储无法跨存储事务——DB 阶段（chunks/terms/meta）整体一个事务（崩溃回滚，DB 与

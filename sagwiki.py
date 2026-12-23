@@ -43,12 +43,7 @@ from datetime import datetime
 from pathlib import Path
 
 import duckdb
-import jieba
 import requests
-
-# jieba 的 Prefix dict 提示打到 stderr, 不污染 stdout(JSON 模式)
-import logging
-jieba.setLogLevel(logging.ERROR)
 
 # ---------------------------------------------------------------- 配置
 EXT_PATH = os.environ.get("TANTIVY_EXT_PATH", "").strip()
@@ -79,11 +74,11 @@ CHUNK_MIN = 40
 MAX_FILE_BYTES = 2_000_000
 DEFAULT_EXTS = [".md", ".txt", ".html", ".htm", ".markdown"]
 
-# 算法常量/停用词/分词/Judge 机制/扩展词/round-robin/frontier/判分池: sag_core 共享
+# 算法常量/停用词/Judge 机制/扩展词/round-robin/frontier/判分池: sag_core 共享
 # (review P2-10; 回退阶梯/JEV prompt/审计 schema/降级语义为两侧刻意分叉, 留本文件)
 from sag_core import (  # noqa: E402
     INITIAL_TOP_K, EXPAND_MAX_NEW, EXPAND_ROUNDS, SEED_K,
-    STOP, jieba_tokens, JudgeDown, search_term, expansion_terms,
+    STOP, JudgeDown, search_term, expansion_terms,
     build_query_terms, interleave_new, frontier_ids as pick_frontier,
     score_pool, load_index_safely, query_token_string, ordered_embeddings,
 )
@@ -300,6 +295,9 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None,
                and (P["index_dir"] / "meta.json").is_file())
 
     con = _connect_db(P["db"], config={"allow_unsigned_extensions": "true"})
+    # 分词统一(P1): df 阶段(chunks→terms)就要用扩展内 tokenize(SQL)——
+    # LOAD 从索引阶段提前到事务前(旧实现 python-jieba 不需要扩展, 顺序无关)。
+    con.execute(f"LOAD '{EXT_PATH}'")
     # 事务边界(review #12): DB 阶段(chunks/terms/meta)整体一个事务——中途崩溃
     # 全部回滚, DB 保持旧状态, 与旧 tantivy 索引一致(旧索引引用旧块, 仍有效)。
     # 索引重建/manifest 写入在 COMMIT 之后(文件系统副作用, 无法随 DB 回滚),
@@ -341,7 +339,7 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None,
                 next_id += 1
                 new_bodies.append(chunk)
 
-        # terms(df 表, chunk 粒度, jieba 分词)。
+        # terms(df 表, chunk 粒度, 索引侧分析器分词——见 sql_tokens/分词统一)。
         # 增量: 只对受影响块重算(旧块 token 集减、新块加), O(delta);
         # 全量(首次/中断自愈/--full): 整表重算, 兼作增量漂移的兜底校正。
         n_chunks = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
@@ -350,13 +348,13 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None,
             # 旧的静默成功会让用户以为库建好了。
             print(f"[warn] 摄入 {len(new_hashes)} 个文件但产生 0 个可索引块: "
                   f"检查文件是否为空/编码错误 (src={src})", file=sys.stderr)
-        if use_inc:
+        if use_inc and _df_tokenizer_current(con):
             delta: dict[str, int] = {}
             for _, body in old_rows:
-                for t in set(jieba_tokens(body)):
+                for t in set(sql_tokens(con, body)):
                     delta[t] = delta.get(t, 0) - 1
             for body in new_bodies:
-                for t in set(jieba_tokens(body)):
+                for t in set(sql_tokens(con, body)):
                     delta[t] = delta.get(t, 0) + 1
             if delta:
                 ph = ",".join("?" * len(delta))
@@ -374,17 +372,24 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None,
                     con.execute(f"DELETE FROM terms WHERE term IN ({ph_dead})",
                                 dead)
         else:
+            # 全量 df 重算(首次/--full/自愈/分词器换代): 一条 SQL 批算——
+            # tokenize 即索引侧分析器, df 与索引 terms 由构造保证一致。
+            # (旧 python-jieba 词典的 df 经 meta['df_tokenizer'] 迁移自动重算)
+            if use_inc:  # 有旧库但分词器换代: 明示非静默(review 意见)
+                print("[df] 分词器与库内 df_tokenizer 不一致, 全量重算 terms 表",
+                      file=sys.stderr)
             con.execute("DELETE FROM terms")
-            df: dict[str, int] = {}
-            for (body,) in con.execute("SELECT body FROM chunks").fetchall():
-                for t in set(jieba_tokens(body)):
-                    df[t] = df.get(t, 0) + 1
-            if df:  # 全部段落 < CHUNK_MIN 时 df 为空, executemany 空列表会崩
-                con.executemany("INSERT INTO terms VALUES (?,?)", list(df.items()))
+            con.execute(
+                "INSERT INTO terms SELECT t, count(*) FROM ("
+                "  SELECT DISTINCT chunk_id, t FROM ("
+                "    SELECT chunk_id, unnest(tokenize(body, 'chinese')) AS t"
+                "    FROM chunks)) GROUP BY t")
         con.execute("INSERT OR REPLACE INTO meta VALUES ('n_chunks', ?)", [str(n_chunks)])
         con.execute("INSERT OR REPLACE INTO meta VALUES ('n_files', ?)", [str(len(new_hashes))])
         con.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
                     [datetime.now().isoformat(timespec="seconds")])
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('df_tokenizer', ?)",
+                    [DF_TOKENIZER])
         con.execute("COMMIT")
     except BaseException:
         try:
@@ -399,7 +404,7 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None,
     #   不符/任何失败 → 回退全量(自愈, 告警不静默)。
     # - 全量: tantivy_create_index(CREATE OR REPLACE, 先清目录, 200ms/百万字符量级)。
     #   首次 build / 中断自愈 / --full / 增量回退都走这条。
-    con.execute(f"LOAD '{EXT_PATH}'")
+    # (扩展已在连接建立时 LOAD——见上, df 阶段依赖 tokenize。)
     t1 = time.time()
     index_mode = "full"
     old_ids = [cid for cid, _ in old_rows]
@@ -542,8 +547,28 @@ def ensure_index_loaded(kb_dir: str):
 
 
 # ---------------------------------------------------------------- 回退阶梯
+# 分词统一(P1): df/查询侧的分词器标识。写入 meta['df_tokenizer']; 与当前值
+# 不一致(旧库是 python-jieba)时增量构建自动全量重算 df(一条 SQL, 不动索引)。
+DF_TOKENIZER = "jieba-rs/sql-tokenize"
+
+
+def _df_tokenizer_current(con) -> bool:
+    row = con.execute(
+        "SELECT value FROM meta WHERE key='df_tokenizer'").fetchone()
+    return bool(row and row[0] == DF_TOKENIZER)
+
+
+def sql_tokens(con, text: str) -> list[str]:
+    """分词统一(P1): 查询/df 侧改走扩展内 jieba-rs(SQL tokenize)——与索引侧
+    同一分析器, 根治两侧词表不对齐(旧 python-jieba 属已知限制)。
+    输出已小写/去标点(jieba-rs 分析器行为, 实测与旧 jieba_tokens 输出一致)。
+    语言固定 'chinese': 与索引建库语言一致, 多语言库属后续工作。"""
+    row = con.execute("SELECT tokenize(?, 'chinese')", [text]).fetchone()
+    return list(row[0]) if row and row[0] else []
+
+
 def ladder_search(con, query: str, df: dict[str, int], n_docs: int):
-    tokens = jieba_tokens(query)
+    tokens = sql_tokens(con, query)
     attempts = []
 
     def q(tokens_seq) -> list[tuple[int, float]]:
@@ -565,11 +590,11 @@ def ladder_search(con, query: str, df: dict[str, int], n_docs: int):
         attempts.append({"level": label, "query": " ".join(toks), "hits": len(hits)})
         return hits
 
-    # L0: token-AND(空格连接 jieba token),不是原文直传。
+    # L0: token-AND(空格连接分词 token),不是原文直传。
     # duckdb-tantivy v0.4.1+ 会把无空格的 CJK 连续串预切成 (t1 OR t2 ...);
     # 原文直传会让"如何对局域网暴露并鉴权"这类问题 OR 命中全库,knowledge
     # 库 ask 只拿到 1 个错块(F1, 2026-12-10 复审)。token-AND 在 v0.3.0 /
-    # v0.4.x 上语义一致,且反引号等特殊字符先被 jieba 过滤,不再触发 Syntax Error。
+    # v0.4.x 上语义一致,且反引号等特殊字符先被分词过滤,不再触发 Syntax Error。
     l0_query = query_token_string(tokens) or query
     try:
         hits = q([l0_query])
@@ -809,7 +834,7 @@ def _deep_single(kb_dir: str, question: str, k: int, con=None) -> dict:
                         expansion_skipped = "no_frontier"
                         break
                     expanded.update(frontier_ids)
-                    terms = expansion_terms(jieba_tokens(question), frontier, df, n_docs)
+                    terms = expansion_terms(sql_tokens(con, question), frontier, df, n_docs)
                     emit("expand_terms", hop=hop,
                          terms=[t["term"] for t in terms])
                     if not terms:
@@ -1267,7 +1292,7 @@ def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
     # pending 状态)。DB 访问保持"单线程"语义(查询毫秒级, 串行无损); deep/ask
     # 的秒级 judge/LLM HTTP 调用在锁外, 请求间真并发。依旧绝不 per-request
     # 重连(扩展同进程 connect+LOAD+close 后对同一文件库二次 connect 挂起,
-    # conftest 头注), jieba 预检期预热(惰性词典加载非线程安全)。
+    # conftest 头注)。
     shared = {"con": None, "meta": {}}
     # 可选 Bearer token(review C1: 原实现零认证 + 0.0.0.0 + 通配 CORS, 知识库对
     # 局域网与浏览器里任意网页同时敞开)。现默认回环绑定; --host 对外暴露时
@@ -1416,8 +1441,6 @@ def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
         con = ensure_index_loaded(kb)
         shared["meta"] = dict(
             con.execute("SELECT key, value FROM meta").fetchall())
-        # jieba 惰性词典加载非线程安全: 并发首切可能竞争初始化, 预检期预热
-        jieba_tokens("并发 预热")
         shared["con"] = _LockedCon(con)
     except Exception as e:
         raise KBError(f"serve 预检失败(先 build? {kb}): {e}") from e
