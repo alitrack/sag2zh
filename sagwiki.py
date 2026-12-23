@@ -37,6 +37,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -982,14 +983,20 @@ def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None,
     try:
         recs = fast_search(kb_dir, query, k * 2, con=con)
         bm25_ranks = {r["doc_id"]: i + 1 for i, r in enumerate(recs["results"][:k * 2])}
-        with _connect_db(emb_db, read_only=True) as econ:
+        # P0#2: 锁只罩 DB 访问, _embed 是 HTTP 调用必须放锁外(保持先校验快照
+        # 再嵌入的原顺序 → 拆两段持锁)。_DB_LOCK 是 RLock, 块内 _revision(con)
+        # 走代理锁可重入, 不自死锁。emb 只读连接不带扩展、非"connect+LOAD 后
+        # 二次 connect"雷区(雷区仅限带扩展加载的主库连接); 两段之间 emb 库被
+        # 别的进程重建的窗口为已知接受(进程内已被 _DB_LOCK 串行)。
+        with _DB_LOCK, _connect_db(emb_db, read_only=True) as econ:
             if (not econ.execute("SELECT 1 FROM duckdb_tables() WHERE table_name='snapshot'").fetchone()
                     or econ.execute("SELECT revision, model FROM snapshot").fetchall()
                     != [(_revision(con), EMB_MODEL)]):
                 raise KBError("向量库与正文或模型不匹配，请重新运行 emb")
-            qv = _embed([query])[0]
-            dim = len(qv)
-            qlit = "[" + ",".join(repr(float(x)) for x in qv) + "]"
+        qv = _embed([query])[0]
+        dim = len(qv)
+        qlit = "[" + ",".join(repr(float(x)) for x in qv) + "]"
+        with _DB_LOCK, _connect_db(emb_db, read_only=True) as econ:
             vec_rows = econ.execute(
                 f"SELECT chunk_id, array_distance(vector, {qlit}::FLOAT[{dim}]) d "
                 f"FROM emb ORDER BY d LIMIT {k}").fetchall()
@@ -1100,13 +1107,84 @@ def cmd_info(kb_dir: str):
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
 
+# ---------------------------------------------------------------- serve 并发原语
+_DB_LOCK = threading.RLock()
+"""进程级 DB 串行锁(P0#2 serve 并发)。ThreadingHTTPServer 下所有 DuckDB 访问
+(主连接的 _LockedCon 代理 + hybrid 的 emb 只读连接)经此锁串行——DB 层保持
+"单线程"语义, 零新增并发面; deep/ask 的秒级 judge/LLM HTTP 调用在锁外,
+请求间真并发。RLock: hybrid 持锁块内经代理再取锁(同线程)可重入。
+CLI 单线程路径取锁无竞争、无行为变化。"""
+
+
+class _Rows:
+    """查询结果快照: 行是 tuple(调用方只按下标访问); fetchall 返回新列表,
+    fetchone 按序取到耗尽。与 duckdb 的语义差异: fetchall 不影响 fetchone
+    游标(duckdb 游标耗尽后 fetchone 只返回 None)——请求路径无此组合用法。
+    存在动机: duckdb 的 execute 返回连接自身, fetch* 在锁外会被并发
+    execute 覆盖 pending 状态 → 串读/错读, 故在锁内物化。"""
+
+    def __init__(self, rows):
+        self._rows = rows
+        self._i = 0
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        if self._i < len(self._rows):
+            r = self._rows[self._i]
+            self._i += 1
+            return r
+        return None
+
+
+class _LockedCon:
+    """线程安全连接代理: 每次 execute/executemany 持 _DB_LOCK 并返回结果快照。
+
+    只实现请求路径会用的三个方法(execute/executemany/close); 新增端点若
+    调用 con 的其他方法会 AttributeError——届时必须扩展本代理, 不要加
+    __getattr__ 裸透传(绕过锁 = 绕过串行保证)。serve 持有的共享连接从不
+    close(CLI 侧 own 连接不经代理)。"""
+
+    def __init__(self, con):
+        self._con = con
+
+    def execute(self, sql, params=None):
+        with _DB_LOCK:
+            if params is None:
+                cur = self._con.execute(sql)
+            else:
+                cur = self._con.execute(sql, params)
+            try:
+                rows = cur.fetchall()
+            except duckdb.InvalidInputException:
+                # DDL/事务语句无结果集(duckdb: "No open result set"); 请求路径
+                # 目前只有 SELECT, 此兜底保证代理对任意语句形状不炸
+                rows = []
+        return _Rows(rows)
+
+    def executemany(self, sql, seq):
+        with _DB_LOCK:
+            self._con.executemany(sql, seq)
+        return _Rows([])
+
+    def close(self):
+        with _DB_LOCK:
+            return self._con.close()
+
+
 # ---------------------------------------------------------------- serve / remote
 def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlparse, parse_qs
     kb = kb_dir
-    # 单连接 + 单线程: DuckDB 连接非线程安全, tantivy 进程级 registry 也禁并发 load;
-    # 本地 KB 工具请求量小, 串行足够
+    # P0#2 并发模型: ThreadingHTTPServer 每请求一线程 + 一条共享主连接
+    # (_LockedCon 代理: 每次 execute 持 _DB_LOCK 串行并把结果物化成快照——
+    # duckdb 的 execute 返回连接自身, fetch* 在锁外会被并发 execute 覆盖
+    # pending 状态)。DB 访问保持"单线程"语义(查询毫秒级, 串行无损); deep/ask
+    # 的秒级 judge/LLM HTTP 调用在锁外, 请求间真并发。依旧绝不 per-request
+    # 重连(扩展同进程 connect+LOAD+close 后对同一文件库二次 connect 挂起,
+    # conftest 头注), jieba 预检期预热(惰性词典加载非线程安全)。
     shared = {"con": None, "meta": {}}
     # 可选 Bearer token(review C1: 原实现零认证 + 0.0.0.0 + 通配 CORS, 知识库对
     # 局域网与浏览器里任意网页同时敞开)。现默认回环绑定; --host 对外暴露时
@@ -1202,9 +1280,12 @@ def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
     # 启动预检: 配置/索引错误暴露在启动期而非第一个请求(review C2: 原惰性初始化
     # 让"第一个请求杀死进程"成为可达路径)。失败抛 KBError, main() 转退出码。
     try:
-        shared["con"] = ensure_index_loaded(kb)
+        con = ensure_index_loaded(kb)
         shared["meta"] = dict(
-            shared["con"].execute("SELECT key, value FROM meta").fetchall())
+            con.execute("SELECT key, value FROM meta").fetchall())
+        # jieba 惰性词典加载非线程安全: 并发首切可能竞争初始化, 预检期预热
+        jieba_tokens("并发 预热")
+        shared["con"] = _LockedCon(con)
     except Exception as e:
         raise KBError(f"serve 预检失败(先 build? {kb}): {e}") from e
 
@@ -1213,7 +1294,7 @@ def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
               file=sys.stderr)
     print(f"sagwiki listening http://{host}:{port}  kb={kb}  "
           f"token={'on' if token else 'off'}", file=sys.stderr)
-    HTTPServer((host, port), H).serve_forever()
+    ThreadingHTTPServer((host, port), H).serve_forever()
 
 
 def remote(base: str, mode: str, query: str, k: int):

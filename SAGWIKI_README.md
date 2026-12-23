@@ -97,12 +97,21 @@ chunk_id 稳定（emb 向量/审计引用不失效），terms df 同步增量重
   （tombstone 统计残留），terms df 表逐位相等；未变文件 chunk_id 不变
 - 漂移自愈：DB 直删 1 块后 build → 索引 docs(120)≠chunks(119) 对账失败 →
   自动回退全量，stderr 告警，下一次 build 恢复增量
+- serve 并发（2026-12-23，WSL，慢裁判 0.3s/判）：**4 并发 /deep 墙钟 1.26s ≈
+  单发 1.25s（4.0× 线性加速，DB 锁只罩毫秒级查询）**；deep 判分期 /search
+  不被阻塞（<2s 硬门，旧单线程 serve 会排队等整轮判分）
 
 ## 踩坑（全部实测）
 1. **`offset`/`length` 是 DuckDB 保留字**，建表/查询必须 `"offset"` 引号。
 2. **tantivy_load_index 会写 mmap 锁文件** → 连接不能 `read_only`，否则 serve 挂起。
-3. **DuckDB 连接非线程安全 + tantivy 进程级 registry 禁并发 load** → serve 必须
-   单线程 + 单连接复用；每请求新开连接会锁死整个服务。
+3. **DB 并发纪律（2026-12-23 P0#2 更新）**：serve 已是多线程（ThreadingHTTPServer，
+   deep/ask 的秒级 judge/LLM HTTP 调用在锁外真并发），但所有 DuckDB 访问经
+   `_DB_LOCK` 串行 + 共享单连接的锁代理（`_LockedCon`——duckdb 的 execute 返回
+   连接自身，pending result 会被并发 execute 覆盖，fetch* 必须在锁内物化成快照）。
+   依旧**绝不 per-request 重连主库连接**（指带扩展加载的 wiki.duckdb 连接）：
+   同进程 connect+LOAD+close 后对同一文件库二次 connect 100% CPU 挂起（conftest
+   头注）。hybrid 每请求对 emb.duckdb 开两次只读短连接——不同文件、不加载扩展，
+   不在雷区；锁内串行（emb 重建的跨进程窗口为已知接受）。
 4. **"最稀有 top2 词" 启发在小语料失效**（df=5 的"主要"盖过 df=160/337 的 "duckdb"）
    → L2 改为全部非停用内容词逐词检索 + sumBM25 主排序 + RRF tie-break。
 5. **jieba 的 "Prefix dict" 提示打到 stdout** 污染 `--json` 输出 → `jieba.setLogLevel(ERROR)`。
