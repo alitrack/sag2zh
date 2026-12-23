@@ -35,6 +35,7 @@ import html as _html
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from datetime import datetime
@@ -248,7 +249,8 @@ def scan_source(src: Path, exts: list[str]) -> dict[str, str]:
     return out
 
 
-def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
+def build(kb_dir: str, src_dir: str, exts: list[str] | None = None,
+          full: bool = False) -> dict:
     P = _kb_paths(kb_dir)
     if not EXT_PATH:
         raise KBError("TANTIVY_EXT_PATH 未设置")
@@ -289,6 +291,13 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
     changed = sorted(k for k in set(new_hashes) & set(old) if old[k] != new_hashes[k])
     removed = sorted(set(old) - set(new_hashes))
 
+    # 增量索引(P0): 未中断 + 库在 + tantivy 索引目录在(meta.json 是 tantivy 标准
+    # 布局文件)。增量走 tantivy_remove_index/tantivy_upsert_index(需 duckdb-tantivy
+    # v0.4.1+), 只动受影响块, O(delta); 未变 chunk_id 保持稳定(emb 向量/审计引用
+    # 不失效)。旧版扩展在 upsert 处 binder 报错 → 下方自动回退全量, 行为不变。
+    use_inc = (not full and not interrupted and P["db"].exists()
+               and (P["index_dir"] / "meta.json").is_file())
+
     con = _connect_db(P["db"], config={"allow_unsigned_extensions": "true"})
     # 事务边界(review #12): DB 阶段(chunks/terms/meta)整体一个事务——中途崩溃
     # 全部回滚, DB 保持旧状态, 与旧 tantivy 索引一致(旧索引引用旧块, 仍有效)。
@@ -303,6 +312,19 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
         # 清单损坏或上次在 COMMIT 后中断时，以库中实际路径为准。
         existing = {row[0] for row in con.execute("SELECT DISTINCT path FROM chunks").fetchall()}
         removed = sorted((set(removed) | existing) - new_hashes.keys())
+        del_paths = removed + added + changed
+        old_rows: list[tuple[int, str]] = []
+        if use_inc and del_paths:
+            # 受影响路径的旧块: 旧 chunk_id 进 tantivy_remove_index, 旧 token 集从
+            # df 扣除。_del_paths 建在事务里(中途崩溃随 DB 回滚), 提交后供索引阶段
+            # join 出 upsert 增量表, 结束时 DROP(不留第二份正文/路径, 同 F7 纪律)。
+            con.execute("CREATE OR REPLACE TABLE _del_paths(p VARCHAR)")
+            con.executemany("INSERT INTO _del_paths VALUES (?)",
+                            [(g,) for g in del_paths])
+            old_rows = con.execute(
+                "SELECT c.chunk_id, c.body FROM chunks c "
+                "JOIN _del_paths d ON c.path = d.p").fetchall()
+        new_bodies: list[str] = []
         if added or changed or removed or not con.execute(
                 "SELECT 1 FROM meta WHERE key='revision'").fetchone():
             con.execute("INSERT OR REPLACE INTO meta VALUES ('revision', uuid()::VARCHAR)")
@@ -316,21 +338,48 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
                 con.execute("INSERT INTO chunks VALUES (?,?,?,?,?)",
                             [next_id, rel, off, len(chunk), chunk])
                 next_id += 1
+                new_bodies.append(chunk)
 
-        # terms(df 表, chunk 粒度, jieba 分词)
-        con.execute("DELETE FROM terms")
+        # terms(df 表, chunk 粒度, jieba 分词)。
+        # 增量: 只对受影响块重算(旧块 token 集减、新块加), O(delta);
+        # 全量(首次/中断自愈/--full): 整表重算, 兼作增量漂移的兜底校正。
         n_chunks = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
         if new_hashes and n_chunks == 0:
             # F3: 有文件但 0 块 = 抽取全空(或切块逻辑错误), 必须可见;
             # 旧的静默成功会让用户以为库建好了。
             print(f"[warn] 摄入 {len(new_hashes)} 个文件但产生 0 个可索引块: "
                   f"检查文件是否为空/编码错误 (src={src})", file=sys.stderr)
-        df: dict[str, int] = {}
-        for (body,) in con.execute("SELECT body FROM chunks").fetchall():
-            for t in set(jieba_tokens(body)):
-                df[t] = df.get(t, 0) + 1
-        if df:  # 全部段落 < CHUNK_MIN 时 df 为空, executemany 空列表会崩
-            con.executemany("INSERT INTO terms VALUES (?,?)", list(df.items()))
+        if use_inc:
+            delta: dict[str, int] = {}
+            for _, body in old_rows:
+                for t in set(jieba_tokens(body)):
+                    delta[t] = delta.get(t, 0) - 1
+            for body in new_bodies:
+                for t in set(jieba_tokens(body)):
+                    delta[t] = delta.get(t, 0) + 1
+            if delta:
+                ph = ",".join("?" * len(delta))
+                cur = dict(con.execute(
+                    f"SELECT term, df FROM terms WHERE term IN ({ph})",
+                    list(delta)).fetchall())
+                keep = [(t, cur.get(t, 0) + d) for t, d in delta.items()
+                        if cur.get(t, 0) + d > 0]
+                if keep:
+                    con.executemany("INSERT OR REPLACE INTO terms VALUES (?,?)",
+                                    keep)
+                dead = [t for t in delta if cur.get(t, 0) + delta[t] <= 0]
+                if dead:
+                    ph_dead = ",".join("?" * len(dead))
+                    con.execute(f"DELETE FROM terms WHERE term IN ({ph_dead})",
+                                dead)
+        else:
+            con.execute("DELETE FROM terms")
+            df: dict[str, int] = {}
+            for (body,) in con.execute("SELECT body FROM chunks").fetchall():
+                for t in set(jieba_tokens(body)):
+                    df[t] = df.get(t, 0) + 1
+            if df:  # 全部段落 < CHUNK_MIN 时 df 为空, executemany 空列表会崩
+                con.executemany("INSERT INTO terms VALUES (?,?)", list(df.items()))
         con.execute("INSERT OR REPLACE INTO meta VALUES ('n_chunks', ?)", [str(n_chunks)])
         con.execute("INSERT OR REPLACE INTO meta VALUES ('n_files', ?)", [str(len(new_hashes))])
         con.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
@@ -343,23 +392,85 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
             pass
         raise
 
-    # tantivy 持久索引(CREATE OR REPLACE 语义; 全量重建, 200ms/百万字符量级)
+    # tantivy 持久索引, 两条路径:
+    # - 增量(P0): tantivy_load_index 注册既有索引 → remove 失效块 → upsert 新块,
+    #   O(delta), 未变 chunk_id 稳定; 完成后索引 docs 数与 chunks 行数对账,
+    #   不符/任何失败 → 回退全量(自愈, 告警不静默)。
+    # - 全量: tantivy_create_index(CREATE OR REPLACE, 先清目录, 200ms/百万字符量级)。
+    #   首次 build / 中断自愈 / --full / 增量回退都走这条。
     con.execute(f"LOAD '{EXT_PATH}'")
-    con.execute("CREATE OR REPLACE TABLE _docs AS SELECT chunk_id AS doc_id, body FROM chunks")
     t1 = time.time()
-    r = con.execute(
-        f"SELECT * FROM tantivy_create_index('{INDEX_NAME}', '_docs', "
-        " id_column:='doc_id', text_column:='body', language:='chinese', "
-        f"path:='{P['index_dir']}')").fetchall()
+    index_mode = "full"
+    old_ids = [cid for cid, _ in old_rows]
+    r: list = []
+    if use_inc:
+        try:
+            r = con.execute(
+                f"SELECT * FROM tantivy_load_index('{INDEX_NAME}', "
+                f"path:='{P['index_dir']}')").fetchall()
+            if old_ids:
+                con.execute("CREATE OR REPLACE TABLE _del_ids(id BIGINT)")
+                con.executemany("INSERT INTO _del_ids VALUES (?)",
+                                [(i,) for i in old_ids])
+                try:
+                    r = con.execute(
+                        f"SELECT * FROM tantivy_remove_index('{INDEX_NAME}', "
+                        "'_del_ids', id_column:='id')").fetchall()
+                finally:
+                    con.execute("DROP TABLE IF EXISTS _del_ids")
+            if added or changed:
+                con.execute(
+                    "CREATE OR REPLACE TABLE _docs AS SELECT c.chunk_id AS doc_id, "
+                    "c.body FROM chunks c JOIN _del_paths d ON c.path = d.p")
+                try:
+                    r = con.execute(
+                        f"SELECT * FROM tantivy_upsert_index('{INDEX_NAME}', '_docs', "
+                        " id_column:='doc_id', text_column:='body')").fetchall()
+                finally:
+                    con.execute("DROP TABLE IF EXISTS _docs")
+            docs = int(r[0][2]) if r else -1
+            if docs != n_chunks:
+                raise KBError(
+                    f"索引文档数 {docs} != 块数 {n_chunks}(索引与库不一致)")
+            index_mode = "incremental"
+        except Exception as e:  # noqa: BLE001 — 任何增量失败回退全量, 自愈
+            print(f"[warn] 增量索引失败({type(e).__name__}), 回退全量重建: {e}",
+                  file=sys.stderr)
+            index_mode = "full-fallback"
+    if index_mode != "incremental":
+        con.execute("CREATE OR REPLACE TABLE _docs AS SELECT chunk_id AS doc_id, body FROM chunks")
+        # 增量路径留下的 tombstone 产物(.del/旧段文件)会被扩展的重建守卫判为
+        # "unrelated index directory"而拒绝清目录(v0.6.0 守卫不认自己 upsert 的
+        # 产物)。索引目录在 kb_dir 内、归本程序所有(README: 索引目录仅供本程序
+        # 使用), 被拒时删除整个目录重试一次; 仍失败才让错误冒出来。
+        try:
+            r = con.execute(
+                f"SELECT * FROM tantivy_create_index('{INDEX_NAME}', '_docs', "
+                " id_column:='doc_id', text_column:='body', language:='chinese', "
+                f"path:='{P['index_dir']}')").fetchall()
+        except duckdb.Error as e:
+            if "refusing to clear" not in str(e):
+                raise
+            print(f"[warn] 索引目录含增量残留被重建守卫拒绝, 删除目录后重建: {e}",
+                  file=sys.stderr)
+            shutil.rmtree(P["index_dir"], ignore_errors=True)
+            r = con.execute(
+                f"SELECT * FROM tantivy_create_index('{INDEX_NAME}', '_docs', "
+                " id_column:='doc_id', text_column:='body', language:='chinese', "
+                f"path:='{P['index_dir']}')").fetchall()
     build_ms = (time.time() - t1) * 1000
-    # F7: _docs 只是建索引的临时表; 常驻会让 wiki.duckdb 存两份正文(约 2x)。
+    # F7: _docs/_del_* 只是建索引的临时表; 常驻会让 wiki.duckdb 多存
+    # 正文/路径/ID 副本(约 2x)。
     con.execute("DROP TABLE IF EXISTS _docs")
+    con.execute("DROP TABLE IF EXISTS _del_paths")
+    con.execute("DROP TABLE IF EXISTS _del_ids")
     n_terms = con.execute("SELECT count(*) FROM terms").fetchone()[0]
     con.close()
 
     manifest = {"files": new_hashes,
                 "stats": {"added": len(added), "changed": len(changed),
                           "removed": len(removed), "n_chunks": n_chunks,
+                          "index_mode": index_mode,
                           "build_ms": round((time.time() - t0) * 1000, 1)}}
     # 原子写(review #12): tmp + os.replace, 崩溃不留半截 JSON; 成功后清脏标记
     tmp = P["manifest"].with_name("manifest.json.tmp")
@@ -368,6 +479,7 @@ def build(kb_dir: str, src_dir: str, exts: list[str] | None = None) -> dict:
     P["building"].unlink(missing_ok=True)
     return {"added": len(added), "changed": len(changed), "removed": len(removed),
             "n_chunks": n_chunks, "n_files": len(new_hashes), "n_terms": n_terms,
+            "index_mode": index_mode,
             "index": r, "build_ms": round(build_ms, 1),
             "total_ms": round((time.time() - t0) * 1000, 1), "kb": str(P["kb"])}
 
@@ -1124,6 +1236,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build"); b.add_argument("kb_dir"); b.add_argument("src_dir")
     b.add_argument("--ext", default=",".join(DEFAULT_EXTS))
+    b.add_argument("--full", action="store_true",
+                   help="强制全量重建索引(默认走未中断的增量路径)")
     i = sub.add_parser("info"); i.add_argument("kb_dir")
     for name, fn in (("search", fast_search), ("deep", deep_search), ("ask", ask)):
         s = sub.add_parser(name); s.add_argument("kb_dir"); s.add_argument("query")
@@ -1150,7 +1264,7 @@ def main():
     try:
         if a.cmd == "build":
             exts = [e if e.startswith(".") else f".{e}" for e in a.ext.split(",")]
-            out = build(a.kb_dir, a.src_dir, exts)
+            out = build(a.kb_dir, a.src_dir, exts, full=a.full)
             print(json.dumps(out, ensure_ascii=False, indent=1))
         elif a.cmd == "info":
             cmd_info(a.kb_dir)

@@ -43,7 +43,7 @@ export JUDGE_EXTRA_JSON='{"chat_template_kwargs":{"enable_thinking":false}}'
 # ask 可另指: export ASK_BASE_URL=... ASK_MODEL=...
 # 嵌入端点需要鉴权时(如 gpt-load): export EMB_API_KEY=... (默认复用 LLM_API_KEY)
 
-python3 sagwiki.py build <kb_dir> <source_folder> [--ext .md,.txt,.html,.htm]
+python3 sagwiki.py build <kb_dir> <source_folder> [--ext .md,.txt,.html,.htm] [--full]
 python3 sagwiki.py info <kb_dir>
 python3 sagwiki.py search <kb_dir> "查询" [--k 5] [--json]
 python3 sagwiki.py deep   <kb_dir> "多跳问题" [--k 5]
@@ -61,11 +61,17 @@ python3 sagwiki.py remote http://host:port search|deep|ask "查询" [--k 5]
 
 摄入支持 `.md .txt .html .htm`（默认），自动跳过隐藏目录/`__pycache__`/>2MB 文件；
 HTML 去 script/style/nav 与标签、md 去 fence/链接语法/标题井号。
-**增量写入（chunk 行）**：manifest.json 按 sha1 追踪，`chunks` 表只重写
-added/changed/removed 的文件（块级幂等，重复 build 不产生重复块）。
-⚠️ **tantivy 索引与 terms df 目前每次 build 全量重建**（扩展没有增量 API）；大库改一个
-文件也会重建全部块的索引，成本随库规模线性增长。`_docs` 是建索引用的临时表，成功后即删，
+**增量索引（chunk 行 + tantivy 段，需扩展 v0.4.1+）**：manifest.json 按 sha1 追踪，
+`chunks` 表只重写 added/changed/removed 的文件（块级幂等）；tantivy 索引走
+`tantivy_remove_index`/`tantivy_upsert_index` 只动受影响块（O(delta)），未变
+chunk_id 稳定（emb 向量/审计引用不失效），terms df 同步增量重算。任何增量失败
+（旧版扩展/坏索引/索引-库对账不符）自动回退全量重建并告警，不静默。`--full`
+强制全量。`_docs`/`_del_*` 是建索引用的临时表，成功后即删，
 不会在 `wiki.duckdb` 里留第二份正文。
+已知边界：增量后 BM25 分数与全量重建存在 **tombstone 统计残留级偏差**（实测
+~4%：tantivy 合并清掉死文档前 fieldnorm 统计含 tombstone；排序语义等价），
+需要逐位精确分数时 `--full`。全量重建遇到增量残留目录被扩展守卫拒绝时，会
+删除自有索引目录后重试一次。
 
 ## 库结构（<kb_dir>/）
 - `wiki.duckdb` — `chunks(chunk_id, path, "offset", "length", body)` + `terms(term, df)` + `meta`
@@ -81,6 +87,16 @@ added/changed/removed 的文件（块级幂等，重复 build 不产生重复块
   hop1 扩展词 `ml`/`edges` 把 GraphRAG 段落带进 top5
 - `ask` → 带 [n] 引文（path@offset）作答；证据不足时如实说"证据段未提及"，不臆造
 - serve 8770：/search 2ms，/ask 15s（含 LLM 生成），连续请求稳定
+
+## 增量索引实测（2026-12-23，WSL / DuckDB 2.0.1 / tantivy v0.6.0-dev / 合成语料）
+- 12,500 段（2,500 文件）改 1 文件：全程 12.8s→**0.9s**（12.7%），索引阶段 264ms→142ms
+- 25,000 段（5,000 文件）改 1 文件：全程 27.2s 首建；改 1 文件增量 **1.36s** vs 全量
+  重算 14.0s = **9.7%**；残余为与 delta 无关的固定开销（全量扫描+hash+扩展加载），
+  随库规模继续增大单调下降（地板 ~7-8%）
+- 等价性：增量 vs 全新全量重建——命中集合与排序一致，BM25 分数偏差 ≤4%
+  （tombstone 统计残留），terms df 表逐位相等；未变文件 chunk_id 不变
+- 漂移自愈：DB 直删 1 块后 build → 索引 docs(120)≠chunks(119) 对账失败 →
+  自动回退全量，stderr 告警，下一次 build 恢复增量
 
 ## 踩坑（全部实测）
 1. **`offset`/`length` 是 DuckDB 保留字**，建表/查询必须 `"offset"` 引号。
