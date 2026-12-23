@@ -135,6 +135,28 @@ wiki 侧 Judge 覆写 `score_many` 为批量批判——`JUDGE_BATCH`（默认 8
   3 次请求 vs 逐条 11 次）；真实端点的端到端延迟收益需真实裁判端点实测，
   属 P2 真实语料基准的范围。
 
+## MCP 包装（P2，2026-12-23）
+`sagwiki_mcp.py`（stdlib 零依赖，stdio JSON-RPC 2.0）把 serve 包装成标准 MCP
+server——任意 MCP 客户端（Claude Desktop / Cursor / mcporter / 自研 agent，
+含 WeKnora 式工具编排）可直接调用本地知识库：
+
+- **工具**：`sagwiki_health`（存活/规模探测）｜`sagwiki_search`（零模型快速
+  检索）｜`sagwiki_deep`（SAG2 多跳深检索）｜`sagwiki_ask`（RAG 问答，答案带
+  `[cN]` 引用表）。
+- **环境变量**：`SAGWIKI_URL`（默认 `http://127.0.0.1:8770`）、
+  `SAGWIKI_TOKEN`（serve 鉴权时）。HTTP 直连不走环境代理。
+- **协议**：initialize 能力协商（tools）+ 版本回显（未知版本回 2025-06-18）；
+  工具级失败走 in-band `isError`（如 serve 不可达，附启动指引）；协议级错误
+  -32601/-32602/-32700；通知无响应；stdin EOF 即退出。
+- 客户端配置（mcpServers）：
+  `{"sagwiki": {"command": "python3", "args": ["/path/sagwiki_mcp.py"],
+  "env": {"SAGWIKI_URL": "http://127.0.0.1:8770",
+  "SAGWIKI_TOKEN": "<serve 鉴权时才需要>"}}}`
+- 冒烟（真实第三方客户端）：`npx -y mcporter list --stdio "python3
+  sagwiki_mcp.py" --name sagwiki`；`npx -y mcporter call --stdio "python3
+  sagwiki_mcp.py" sagwiki_search --args '{"query": "...", "k": 3}'`
+  （2026-12-24 实测：握手/工具枚举/调用全通）。
+
 ## 库结构（<kb_dir>/）
 - `wiki.duckdb` — `chunks(chunk_id, path, "offset", "length", body)` + `terms(term, df)` + `meta`
 - `index/wiki/` — tantivy 持久索引（mmap 目录，中文 jieba-rs 分词）
