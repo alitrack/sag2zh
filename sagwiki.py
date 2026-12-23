@@ -1031,37 +1031,102 @@ def hybrid_search(kb_dir: str, query: str, k: int = 8, con=None,
 
 
 # ---------------------------------------------------------------- Q&A
-def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
-        strict: bool = False, neighbor: bool = False, con=None) -> dict:
+def ask_stream(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
+               strict: bool = False, neighbor: bool = False, con=None):
+    """F4(P1): /ask 流式管道(生成器)。事件序: references(证据先行) → answer*
+    (增量) → complete(完整回执, 字段与非流式历史返回一致)。
+    空检索: references(空列表) → complete(兜底话术), 无 answer 事件。
+    错误: 首个事件之前抛 KBError(serve 尚未发 SSE 头 → 400 JSON); 生成中途
+    抛 KBError(serve 已发头 → 补 error 事件后收流)。
+    端点不支持 SSE(Content-Type 非 text/event-stream)时回退为解析完整 JSON、
+    单发一个全量增量(测试假端点即此形态, 仅适用于 200+非 SSE JSON)。
+    SSE 解析限制: 逐 `data:` 行独立 json.loads(OpenAI 兼容载荷恒单行,
+    不支持跨多行的 data 字段); EOF 无 [DONE] 视为流正常结束——部分
+    OpenAI 兼容端点不发 DONE, 拿到的部分答案照常 complete。"""
     if not (ASK_URL and ASK_MODEL):
         raise KBError("ASK_BASE_URL/ASK_MODEL(或 JUDGE_*) 未设置, 无法作答")
     recs = (hybrid_search(kb_dir, question, k, con=con, neighbor=neighbor)
             if hybrid else fast_search(kb_dir, question, k, con=con))
+    citations = [{"n": i, "path": x["path"], "offset": x["offset"],
+                  "doc_id": x["doc_id"]}
+                 for i, x in enumerate(recs["results"], 1)]
+    retrieval = {"mode": recs["mode"], "n_hits": recs["n_hits"]}
+    yield {"event": "references", "citations": citations, "retrieval": retrieval}
     if not recs["results"]:
-        return {"question": question, "answer": "知识库中没有检索到相关证据。", "citations": []}
+        yield {"event": "complete", "answer": "知识库中没有检索到相关证据。",
+               "citations": [], "retrieval": retrieval}
+        return
     blocks = []
     for i, r in enumerate(recs["results"], 1):
         blocks.append(f"[{i}] ({r['path']}@{r['offset']})\n{r['text'][:1500]}")
     user = "证据段:\n\n" + "\n\n".join(blocks) + f"\n\n问题:{question}\n\n请回答(引用标注 [n])。"
+    parts: list[str] = []
+    r = None
     try:
         r = requests.post(ASK_URL,
                           json={"model": ASK_MODEL,
-                                "messages": [{"role": "system", "content": ASK_SYS_STRICT if strict else ASK_SYS},
+                                "messages": [{"role": "system",
+                                              "content": ASK_SYS_STRICT if strict else ASK_SYS},
                                              {"role": "user", "content": user}],
-                                "temperature": 0.2, "max_tokens": 1200},
+                                "temperature": 0.2, "max_tokens": 1200,
+                                "stream": True},
                           headers=_llm_headers(),
-                          timeout=180, proxies={"http": None, "https": None})
+                          timeout=(10, 180), stream=True,
+                          proxies={"http": None, "https": None})
         r.raise_for_status()
-        ans = r.json()["choices"][0]["message"]["content"]
+        if "text/event-stream" in r.headers.get("Content-Type", ""):
+            for line in r.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(payload)
+                except ValueError:
+                    continue   # 心跳/注释行等非 JSON payload
+                try:
+                    delta = obj["choices"][0]["delta"].get("content")
+                except (KeyError, IndexError, TypeError):
+                    delta = None
+                if delta:
+                    parts.append(delta)
+                    yield {"event": "answer", "delta": delta}
+        else:
+            # 非 SSE 端点(如测试假端点): 完整 JSON, 单发一个全量增量
+            ans = r.json()["choices"][0]["message"]["content"]
+            if not isinstance(ans, str):
+                raise KBError("作答端点返回空答案")
+            parts.append(ans)
+            yield {"event": "answer", "delta": ans}
     except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
         raise KBError(f"作答请求失败或响应无效: {type(exc).__name__}") from exc
-    if not isinstance(ans, str) or not ans.strip():
+    finally:
+        if r is not None:
+            try:
+                r.close()   # review pi#2: 上游关闭失败不应掩盖生成器退出
+            except Exception:  # noqa: BLE001
+                pass
+    answer = "".join(parts).strip()
+    if not answer:
         raise KBError("作答端点返回空答案")
-    return {"question": question, "answer": ans.strip(),
-            "citations": [{"n": i, "path": x["path"], "offset": x["offset"],
-                           "doc_id": x["doc_id"]}
-                          for i, x in enumerate(recs["results"], 1)],
-            "retrieval": {"mode": recs["mode"], "n_hits": recs["n_hits"]}}
+    yield {"event": "complete", "answer": answer, "citations": citations,
+           "retrieval": retrieval}
+
+
+def ask(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,
+        strict: bool = False, neighbor: bool = False, con=None) -> dict:
+    """非流式入口(历史签名不变): 聚合 ask_stream 的 complete 事件。
+    与旧实现的差异: 空检索返回也带 retrieval 键(统一字段)。"""
+    final = None
+    for ev in ask_stream(kb_dir, question, k, hybrid=hybrid, strict=strict,
+                         neighbor=neighbor, con=con):
+        if ev["event"] == "complete":
+            final = ev
+    if final is None:      # 理论不可达(complete 与抛错二选一), 防御性兜底
+        raise KBError("作答流未产生 complete 事件")
+    return {"question": question, "answer": final["answer"],
+            "citations": final["citations"], "retrieval": final["retrieval"]}
 
 
 # ---------------------------------------------------------------- 输出
@@ -1216,6 +1281,51 @@ def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
                 return None
             return v
 
+        def _sse(self, ev, obj) -> bool:
+            """写一条 SSE 事件并 flush; 客户端断开(BrokenPipe/Reset)返回 False。"""
+            try:
+                body = json.dumps(obj, ensure_ascii=False)
+                self.wfile.write(f"event: {ev}\ndata: {body}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError):
+                return False
+
+        def _ask_stream(self, kb, query, k, **kw):
+            """F4: /ask?stream=1 → SSE。头惰性发送: 首个事件之前出错走既有
+            400 JSON 路径; 已发头之后出错补 error 事件收流(连接随之关闭,
+            SSE 以连接关闭为终止符)。客户端断开 → 关闭生成器(其 finally 会
+            关掉上游 requests 流)。"""
+            headers_sent = False
+            gen = ask_stream(kb, query, k, **kw)
+            try:
+                for ev in gen:
+                    if not headers_sent:
+                        self.send_response(200)
+                        self.send_header("Content-Type",
+                                         "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        # HTTP/1.0 无 Content-Length: 显式声明连接随流关闭
+                        # (review pi#1: 客户端不应期望 Keep-Alive)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        headers_sent = True
+                    if not self._sse(ev["event"], ev):
+                        gen.close()
+                        return
+            except KBError as e:
+                if headers_sent:
+                    self._sse("error", {"error": str(e)})
+                else:
+                    self._send(400, {"error": str(e)})
+            except (Exception, SystemExit) as e:
+                print(f"[serve] 500 {self.path}: {type(e).__name__}: {e}",
+                      file=sys.stderr)
+                if headers_sent:
+                    self._sse("error", {"error": "internal error"})
+                else:
+                    self._send(500, {"error": "internal error"})
+
         def do_GET(self):
             if token and self.headers.get("Authorization", "") != f"Bearer {token}":
                 self._send(401, {"error": "unauthorized"}); return
@@ -1259,11 +1369,16 @@ def serve(kb_dir: str, port: int, host: str = "127.0.0.1"):
                     k = self._qint(q, "k", 6)
                     if k is None:
                         return
-                    self._send(200, ask(kb, query, k,
-                                        hybrid=q.get("hybrid", ["0"])[0] in ("1", "true"),
-                                        strict=q.get("strict", ["0"])[0] in ("1", "true"),
-                                        neighbor=q.get("neighbor", ["0"])[0] in ("1", "true"),
-                                        con=shared["con"]))
+                    kw = {"hybrid": q.get("hybrid", ["0"])[0] in ("1", "true"),
+                          "strict": q.get("strict", ["0"])[0] in ("1", "true"),
+                          "neighbor": q.get("neighbor", ["0"])[0] in ("1", "true")}
+                    if q.get("stream", ["0"])[0] in ("1", "true"):
+                        # review(sigil): 必须传共享代理连接——漏传会让 ask_stream
+                        # 走 fast_search 的 own 路径每请求自开连接+LOAD 扩展,
+                        # 同一 serve 第二个流式请求即踩"二次 connect 挂起"雷区。
+                        self._ask_stream(kb, query, k, con=shared["con"], **kw)
+                        return
+                    self._send(200, ask(kb, query, k, **kw, con=shared["con"]))
                 else:
                     self._send(404, {"error": "not found"})
             except KBError as e:

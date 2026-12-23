@@ -55,6 +55,23 @@ python3 sagwiki.py remote http://host:port search|deep|ask "查询" [--k 5]
 **serve 安全**：默认仅绑 `127.0.0.1`；对局域网暴露用 `--host 0.0.0.0` 并设
 `SAGWIKI_TOKEN`（Bearer 鉴权，`remote` 客户端自动携带同环境变量 token；未设 token
 对外绑定会打告警）。响应不再带通配 CORS 头。
+
+## /ask 流式（SSE，F4）
+
+`GET /ask?stream=1&q=...&k=6`（其余参数同非流式）→ `text/event-stream`，事件序：
+
+```text
+event: references   证据先行: citations + retrieval, 生成开始前即达
+event: answer       ×N, 增量 delta
+event: complete     完整回执: answer/citations/retrieval(与非流式返回同字段)
+```
+
+空检索：`references`（空 citations）→ `complete`（兜底话术），无 answer 事件。
+错误：头未发时 400 JSON（既有语义）；已发头后补 `error` 事件收流。客户端断开
+→ 服务端关闭生成器并释放上游连接。端点不支持 SSE（Content-Type 非
+text/event-stream）时自动回退为单增量（答案一次性）。
+传输语义：SSE 响应走 HTTP/1.0 + `Connection: close`——连接随流关闭，客户端
+不应期望 Keep-Alive，以 `complete` 事件为逻辑终点、EOF 为传输终点。
 **单库单写连接**：serve 运行时持有 `wiki.duckdb` 写锁，本地 `search/info/emb/build`
 会报“库被其他进程占用”。此时用 `remote`/HTTP 接口，或先停 serve；这是 DuckDB
 文件锁语义，不是 bug。
