@@ -65,6 +65,8 @@ def main():
 
     mode = S.retrieval_mode()
     runs = S.RUNS_DIR if mode == "ladder" else S.RUNS_DIR / mode
+    if S.title_mode(mode):
+        runs = S.RUNS_DIR / (mode + "-title")
     corpus = S.load_corpus()
     df = json.loads(S.DF_PATH.read_text())
     texts = S.doc_by_id(corpus)
@@ -245,6 +247,7 @@ def main():
 
     summary = {
         "retrieval": mode,
+        "expansion": os.environ.get("SAG2ZH_EXPAND_MODE", "").strip() or "tfidf",
         "n_questions": n,
         "recall5_evidence_baseline": round(avg_rec_base, 4),
         "recall5_evidence_sag2": round(avg_rec_sag2, 4),

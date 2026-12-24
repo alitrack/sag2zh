@@ -112,7 +112,7 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 | `SAG2ZH_DF` | `data/df_table.json` | 词 df 表路径 |
 | `SAG2ZH_RERANK_JUDGE` | 空 | `=1` 时用本地 cross-encoder 裁判（`SAG2ZH_RERANK_MODEL` 指向 Qwen3-Reranker 目录），无需 JUDGE_BASE_URL |
 | `SAG2ZH_INITIAL_TOP_K` | `10` | 首跳候选数；官方 SAG2 为 100，放宽可提升召回（本机 MuSiQue 1,000 题 R@5 44.55→52.80） |
-| `SAG2ZH_EXPAND_MODE` | 空 | `=entity` 时扩展词改用大写实体短语（对齐 SAG2 capitalized-names 配方；同基准 52.80→55.36）。⚠️ entity 正则只认大写英文短语，**中文语料必须留空走默认 jieba TF-IDF 扩展**——中文 zh-wiki 留出集 597 题实测：entity 模式恒 no_terms（扩展全灭），默认模式下扩展正常触发（578/597 题满 2 轮），最终 R@5 61.78%→70.07% |
+| `SAG2ZH_EXPAND_MODE` | 空 | `=title` 启用下述中文标题关联。`=entity` 时扩展词改用大写实体短语（对齐 SAG2 capitalized-names 配方；同基准 52.80→55.36）。⚠️ entity 正则只认大写英文短语，**中文语料必须留空走默认 jieba TF-IDF 扩展**——中文 zh-wiki 留出集 597 题实测：entity 模式恒 no_terms（扩展全灭），默认模式下扩展正常触发（578/597 题满 2 轮），最终 R@5 61.78%→70.07% |
 | `SAG2ZH_RETRIEVAL` | `ladder` | 首轮检索模式: `ladder` / `or` / `rrf` / `tri` / `subquery` |
 | `TURBOVEC_EXT_PATH` | 空 | 本地构建的 `turbovec.duckdb_extension`;`tri` 和 `subquery` 使用 |
 | `EMB_BASE_URL` | 空 | 完整 embeddings 端点(如 `http://host:port/v1/embeddings`);`tri` 和 `subquery` 使用 |
@@ -138,6 +138,8 @@ SAG2ZH_RETRIEVAL=rrf python3 eval.py --quick --fresh
 ```
 
 单跳中文问答可试 `SAG2ZH_RETRIEVAL=or_adaptive python3 eval.py --fresh`，只支持 `SAG2ZH_INITIAL_TOP_K=10`。OR 过滤悬空 ID 和重复项后，若第一名和第六名分数均有限、第六名大于零且第一名至少是它的 1.75 倍，首轮只留前 5 条，否则最多留 10 条。`or_budget` 记录决策，评测写入 `runs/or_adaptive/`。该规则按 CMRC2018 单跳段落召回选取，可能丢失多跳证据，也会影响无裁判时的首轮列表。批量裁判的请求数未必下降。默认仍用 `ladder`。
+
+多跳实验可设置 `SAG2ZH_EXPAND_MODE=title`。适用于每篇文档按「标题、换行、正文」组织的语料。每次查询从当前语料建立前缀树，忽略无换行、标题不足两字或同名歧义的目标。在正文每个起点取最长标题，按来源轮流选未见文档。第一轮从全部首轮文档出发，第二轮从上一轮新增文档出发，每轮最多 10 条。此模式替代关键词扩展。没有链接时停止，不回退到关键词。零分文档也可提供链接，只有正分种子进入裁判上下文。新增文档的 BM25 记为 0，终排仍按 JEV、BM25 和 ID。审计 `title_links` 保留来源和目标 ID。无裁判时只返回首轮。不能与 `subquery` 或证据早停同用。`eval.py` 在 `runs/<检索模式>-title/` 独立续跑。逐查询建树会增加内存和延迟，完整扩展可能增加裁判费用。该开关只作用于 SAG2ZH。
 
 仅对单跳场景试用 `SAG2ZH_RETRIEVAL=or_adaptive SAG2ZH_EVIDENCE_STOP=1`。默认关闭。只在逐条裁判、首轮恰好 5 条且第一名至少是第五名的 1.75 倍、第五名为正、评分完整、首轮有正分证据、第一次扩展至少新增 5 条时，额外询问一次现有裁判（协议失败可重试）。严格返回 `1` 才停止并按首轮结果终排。失败或不确定则继续，最大扩展轮数不变。审计见 `evidence_check` 和 `sufficient_evidence`。这会增加一次判断的开销，不能保证多跳证据完整。混合或多跳场景建议保持关闭。
 

@@ -790,6 +790,59 @@ def run_subquery(question, qid, texts, audit, judge, initial, generate, lookup, 
                 expansion_skipped=reason, pool=pool, subquery_calls=calls)
 
 
+def title_mode(mode):
+    if os.environ.get("SAG2ZH_EXPAND_MODE", "").strip() != "title":
+        return False
+    if mode == "subquery" or os.environ.get("SAG2ZH_EVIDENCE_STOP") == "1":
+        raise ValueError("title expansion conflicts with subquery or evidence stop")
+    return True
+
+
+class TitleLinks:
+    """Query-local trie over unique first lines. None marks a terminal."""
+    def __init__(self, texts):
+        self.root = {}
+        self.bodies = {}
+        for did, text in texts.items():
+            title, sep, body = text.partition("\n")
+            self.bodies[did] = body
+            title = title.strip()
+            if sep and len(title) >= 2:
+                node = self.root
+                for char in title:
+                    node = node.setdefault(char, {})
+                node[None] = did if None not in node else None
+
+    def targets(self, source):
+        body = self.bodies[source]
+        for start in range(len(body)):
+            node = self.root
+            target = None
+            for pos in range(start, len(body)):
+                node = node.get(body[pos])
+                if node is None:
+                    break
+                if None in node:
+                    target = node[None]
+            if target is not None and target != source:
+                yield target
+
+    def take(self, sources, seen, limit):
+        from collections import deque
+        queue = deque((i, self.targets(i)) for i in sources)
+        used = set(seen)
+        out = []
+        while queue and len(out) < limit:
+            source, targets = queue.popleft()
+            for did in targets:
+                if did not in used:
+                    used.add(did)
+                    out.append((source, did))
+                    queue.append((source, targets))
+                    break
+        return out
+
+
 def _rank_key(c):
     return (-(c["jev"] if c["jev"] is not None else -1), -(c["bm25"] or 0), c["id"])
 
@@ -836,6 +889,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
     texts = doc_by_id(corpus)
     n_docs = len(corpus["docs"])
     mode = retrieval_mode()
+    use_titles = title_mode(mode)
     con = connect_db()
     if mode == "subquery":
         try:
@@ -913,61 +967,77 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         # 只从裁判标记为“必需证据”(p>0) 的段落抽扩展词(SAG2 frontier 的 PoC 变体)
         frontier_ids = pick_frontier(scored, SEED_K)
         seed_ids = list(frontier_ids)
-        if not frontier_ids:
+        links = TitleLinks(texts) if use_titles else None
+        sources = list(pool)
+        if not frontier_ids and links is None:
             expansion_skipped = "no_evidence_seed"
             audit.emit("expand_skip", hop=0, reason="no_evidence_seed")
         expanded = set()
         context_texts = [pool[i]["text"] for i in frontier_ids]
 
         for hop in range(1, EXPAND_ROUNDS + 1):
-            frontier = [pool[i] for i in frontier_ids if i not in expanded]
-            if not frontier:
-                expansion_skipped = "no_frontier"
-                audit.emit("expand_skip", hop=hop, reason="no_frontier")
-                break
-            expanded.update(i for i in frontier_ids)
-            q_tokens = jieba_tokens(question)
-            if os.environ.get("SAG2ZH_EXPAND_MODE", "").strip() == "entity":
-                terms = entity_expansion_terms(frontier, df, n_docs, q_tokens)
+            new_list: list[dict]
+            if links is not None:
+                edges = links.take(sources, seen, EXPAND_MAX_NEW)
+                audit.emit("title_links", hop=hop, edges=edges)
+                if not edges:
+                    expansion_skipped = "no_title_links"
+                    audit.emit("expand_skip", hop=hop, reason=expansion_skipped)
+                    break
+                per_term = []
+                new_list = [dict(id=did, text=texts[did], bm25=0.0, jev=None,
+                                 hop=hop, exp_term=None, parent=parent)
+                            for parent, did in edges]
+                sources = [did for _, did in edges]
             else:
-                terms = expansion_terms(q_tokens, frontier, df, n_docs)
-            audit.emit("expand_terms", hop=hop,
-                       terms=[{"term": t["term"], "score": round(t["score"], 3),
-                               "tf": t["tf"], "df": t["df"],
-                               "seed_id": t["seed_id"]} for t in terms])
-            if not terms:
-                expansion_skipped = "no_terms"
-                audit.emit("expand_skip", hop=hop, reason="no_terms")
-                break
+                frontier = [pool[i] for i in frontier_ids if i not in expanded]
+                if not frontier:
+                    expansion_skipped = "no_frontier"
+                    audit.emit("expand_skip", hop=hop, reason="no_frontier")
+                    break
+                expanded.update(i for i in frontier_ids)
+                q_tokens = jieba_tokens(question)
+                if os.environ.get("SAG2ZH_EXPAND_MODE", "").strip() == "entity":
+                    terms = entity_expansion_terms(frontier, df, n_docs, q_tokens)
+                else:
+                    terms = expansion_terms(q_tokens, frontier, df, n_docs)
+                audit.emit("expand_terms", hop=hop,
+                           terms=[{"term": t["term"], "score": round(t["score"], 3),
+                                   "tf": t["tf"], "df": t["df"],
+                                   "seed_id": t["seed_id"]} for t in terms])
+                if not terms:
+                    expansion_skipped = "no_terms"
+                    audit.emit("expand_skip", hop=hop, reason="no_terms")
+                    break
 
-            query_terms = build_query_terms(terms)
-            # 逐词检索 + attributed 过滤(首词优先) + 真 round-robin 交错(sag_core)
-            per_term = []
-            per_term_hits: list[tuple[str, list[tuple[int, float]]]] = []
-            attributed: set[int] = set()
-            for s, is_variant in query_terms:
-                t0 = time.time()
-                hits_t = search_term(con, "sag2zh", s)
-                new_here = [(did, sc) for did, sc in hits_t
-                            if did not in seen and did not in attributed]
-                attributed.update(did for did, _ in new_here)
-                per_term.append({"term": s, "variant": is_variant,
-                                 "hits": len(hits_t),
-                                 "new": [did for did, _ in new_here]})
-                audit.emit("expand_search", hop=hop, term=s,
-                           variant=is_variant,
-                           hits=len(hits_t), new=[did for did, _ in new_here],
-                           ms=round((time.time() - t0) * 1000, 1))
-                per_term_hits.append((s, new_here))
-            new_list: list[dict] = [
-                {"id": did, "text": texts[did], "bm25": sc,
-                 "jev": None, "hop": hop, "exp_term": s}
-                for (s, did, sc) in interleave_new(per_term_hits, EXPAND_MAX_NEW)]
-            if (_clear_prefix(mode, hits)
-                    and evidence_stop(judge, question, pool, len(new_list), hop, audit)):
-                expansion_skipped = "sufficient_evidence"
-                audit.emit("expand_skip", hop=hop, reason=expansion_skipped)
-                break
+                query_terms = build_query_terms(terms)
+                # 逐词检索 + attributed 过滤(首词优先) + 真 round-robin 交错(sag_core)
+                per_term = []
+                per_term_hits: list[tuple[str, list[tuple[int, float]]]] = []
+                attributed: set[int] = set()
+                for s, is_variant in query_terms:
+                    t0 = time.time()
+                    hits_t = search_term(con, "sag2zh", s)
+                    new_here = [(did, sc) for did, sc in hits_t
+                                if did not in seen and did not in attributed]
+                    attributed.update(did for did, _ in new_here)
+                    per_term.append({"term": s, "variant": is_variant,
+                                     "hits": len(hits_t),
+                                     "new": [did for did, _ in new_here]})
+                    audit.emit("expand_search", hop=hop, term=s,
+                               variant=is_variant,
+                               hits=len(hits_t), new=[did for did, _ in new_here],
+                               ms=round((time.time() - t0) * 1000, 1))
+                    per_term_hits.append((s, new_here))
+                new_list = [
+                    {"id": did, "text": texts[did], "bm25": sc,
+                     "jev": None, "hop": hop, "exp_term": s}
+                    for (s, did, sc) in interleave_new(per_term_hits, EXPAND_MAX_NEW)]
+                if (_clear_prefix(mode, hits)
+                        and evidence_stop(judge, question, pool, len(new_list), hop, audit)):
+                    expansion_skipped = "sufficient_evidence"
+                    audit.emit("expand_skip", hop=hop, reason=expansion_skipped)
+                    break
             for c in new_list:
                 pool[c["id"]] = c
                 seen.add(c["id"])
@@ -993,7 +1063,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
             frontier_ids = pick_frontier(scored, SEED_K)
             if frontier_ids:
                 seed_ids = list(frontier_ids)
-            if not frontier_ids:
+            if not frontier_ids and links is None:
                 audit.emit("expand_skip", hop=hop + 1, reason="no_evidence_seed")
                 break
             context_texts = [pool[i]["text"] for i in frontier_ids]
