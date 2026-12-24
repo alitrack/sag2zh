@@ -65,6 +65,8 @@ def main():
 
     mode = S.retrieval_mode()
     runs = S.RUNS_DIR if mode == "ladder" else S.RUNS_DIR / mode
+    if S.gap_mode(mode):
+        runs = S.RUNS_DIR / (mode + "-gap")
     titles = S.title_mode(mode)
     chain, adaptive = S.title_options(titles)
     if titles:

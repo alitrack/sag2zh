@@ -825,6 +825,44 @@ def chain_order(ranked, pool):
     return [pool[i] for i in dict.fromkeys(priority)]
 
 
+def gap_mode(mode):
+    if os.getenv("SAG2ZH_EXPAND_MODE", "").strip() != "gap":
+        return False
+    if mode == "subquery" or os.getenv("SAG2ZH_EVIDENCE_STOP") == "1":
+        raise ValueError("gap expansion conflicts with subquery or evidence stop")
+    return True
+
+
+def gap_hits(con, config, question, frontier, previous, texts, seen, audit, hop):
+    seeds = [c["id"] for c in frontier]
+    try:
+        base, model = config
+        query = generate_subquery(base, model, question, [c["text"] for c in frontier], previous)
+    except (requests.RequestException, InvalidResponse) as exc:
+        audit.emit("gap_query", hop=hop, seeds=seeds, reason=type(exc).__name__)
+        return [], previous
+
+    def tokens(s):
+        return list(dict.fromkeys(t for t in jieba_tokens(s)
+                                  if t.isalnum() and t.upper() not in {"AND", "OR", "NOT"}))
+
+    terms = tokens(query)
+    if not terms or any(set(terms) == set(tokens(s)) for s in (question, previous) if s):
+        audit.emit("gap_query", hop=hop, seeds=seeds, reason="empty_or_repeat")
+        return [], previous
+    rows = con.execute(
+        "SELECT doc_id, score FROM tantivy_search_index('sag2zh', ?, top_k:=100)",
+        [" OR ".join(terms)]).fetchall()
+    valid = {}
+    for did, score in rows:
+        if did in texts and did not in seen:
+            valid.setdefault(did, score)
+    picked = list(valid.items())[:min(5, EXPAND_MAX_NEW)]
+    audit.emit("gap_query", hop=hop, seeds=seeds, query=query, hits=list(valid),
+               selected=[i for i, _ in picked], reason="ok" if picked else "no_new")
+    return picked, query
+
+
 def title_mode(mode):
     if os.environ.get("SAG2ZH_EXPAND_MODE", "").strip() != "title":
         return False
@@ -924,6 +962,12 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
     texts = doc_by_id(corpus)
     n_docs = len(corpus["docs"])
     mode = retrieval_mode()
+    gap = gap_mode(mode)
+    config = (os.getenv("SAG2ZH_SUBQUERY_BASE_URL", "").strip(),
+              os.getenv("SAG2ZH_SUBQUERY_MODEL", "").strip())
+    if gap and judge is not None and not all(config):
+        raise ValueError("gap requires SAG2ZH_SUBQUERY_BASE_URL and SAG2ZH_SUBQUERY_MODEL")
+    previous = ""
     use_titles = title_mode(mode)
     chain_rank, adaptive_budget = title_options(use_titles)
     con = connect_db()
@@ -1047,7 +1091,11 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                            terms=[{"term": t["term"], "score": round(t["score"], 3),
                                    "tf": t["tf"], "df": t["df"],
                                    "seed_id": t["seed_id"]} for t in terms])
-                if not terms:
+                extra = []
+                if gap:
+                    extra, previous = gap_hits(con, config, question, frontier, previous,
+                                               texts, seen, audit, hop)
+                if not terms and not extra:
                     expansion_skipped = "no_terms"
                     audit.emit("expand_skip", hop=hop, reason="no_terms")
                     break
@@ -1056,7 +1104,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                 # 逐词检索 + attributed 过滤(首词优先) + 真 round-robin 交错(sag_core)
                 per_term = []
                 per_term_hits: list[tuple[str, list[tuple[int, float]]]] = []
-                attributed: set[int] = set()
+                attributed = {did for did, _ in extra}
                 for s, is_variant in query_terms:
                     t0 = time.time()
                     hits_t = search_term(con, "sag2zh", s)
@@ -1071,10 +1119,13 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                                hits=len(hits_t), new=[did for did, _ in new_here],
                                ms=round((time.time() - t0) * 1000, 1))
                     per_term_hits.append((s, new_here))
-                new_list = [
+                remaining = EXPAND_MAX_NEW - len(extra)
+                fill = interleave_new(per_term_hits, remaining) if remaining else []
+                new_list = [dict(id=i, text=texts[i], bm25=score, jev=None,
+                                 hop=hop, exp_term=previous) for i, score in extra] + [
                     {"id": did, "text": texts[did], "bm25": sc,
                      "jev": None, "hop": hop, "exp_term": s}
-                    for (s, did, sc) in interleave_new(per_term_hits, EXPAND_MAX_NEW)]
+                    for (s, did, sc) in fill]
                 if (_clear_prefix(mode, hits)
                         and evidence_stop(judge, question, pool, len(new_list), hop, audit)):
                     expansion_skipped = "sufficient_evidence"

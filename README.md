@@ -318,6 +318,12 @@ tri 触库测试需要额外 `export TURBOVEC_EXT_PATH=...`(未设时自动 skip
 - 检索基础设施:duckdb + [duckdb-tantivy](https://github.com/alitrack/duckdb-tantivy)
   (中文分词 jieba-rs)、[jieba](https://github.com/fxsjy/jieba)(Python 侧)。
 
+## 缺失证据查询扩展（实验）
+
+在 `run_sag2` 中设置 `SAG2ZH_EXPAND_MODE=gap`，配置支持 JSON Schema 的 `SAG2ZH_SUBQUERY_BASE_URL`（含 `/v1`）及 `SAG2ZH_SUBQUERY_MODEL`，按需设置 `SAG2ZH_SUBQUERY_API_KEY`。仅使用获准接收问题与证据原文的服务。配合 `ladder` 或 `or_adaptive` 使用无需向量。与 `subquery` 首轮模式、标题专用选项及 `SAG2ZH_EVIDENCE_STOP=1` 互斥。无裁判时保留原降级行为。
+
+每轮有新正分种子时，用原问题、这些段落和上次有效查询生成一个子问题。用去重后的字母数字词（含汉字，剔除布尔运算符）做 OR 检索，取前 100 中未见且有效的至多 5 篇。原 TF-IDF 候选按原交错顺序补足每轮最多 10 篇，最多两轮，仍按原规则终排。网络错误、生成响应无效、空词、与原问题或上次查询词集重复、没有新文档时使用关键词路径。查看 `gap_query` 的 `reason` 和 `seeds`，有效检索另记查询、有效未见 ID 及入选 ID。生成请求在裁判计数之外，最多额外两次。`eval.py` 使用 `<首轮模式>-gap` 子目录，更换模型或语料请用 `--fresh`。不影响 sagwiki 服务。
+
 ## 中文地理多跳回归集
 
 `python make_zh_benchmark.py source.json new-directory` 从本地 SAG2ZH `docs` 重建 `dev.json` 和 `test.json`，忽略输入问题。每篇 `text` 须为唯一标题、换行和正文。输出目录必须不存在。脚本仅覆盖明确的「中华人民共和国某省下辖的地级市」及省会表述。两跳取省条目首句简称，三跳取省会首句别称或又称。过滤答案提前出现、首篇直接点名省会等情况。每侧都须有两种题型，数量不足或跨集标题、正文规范化后完全相同会报错。按省分组，干扰文档按标题散列分配。修改源库可能改变分组，比较时应固定输出摘要。
