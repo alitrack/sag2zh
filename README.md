@@ -137,6 +137,8 @@ SAG2ZH_RETRIEVAL=or python3 sag2zh.py search '供应商 合同 返利'
 SAG2ZH_RETRIEVAL=rrf python3 eval.py --quick --fresh
 ```
 
+单跳中文问答可试 `SAG2ZH_RETRIEVAL=or_adaptive python3 eval.py --fresh`，只支持 `SAG2ZH_INITIAL_TOP_K=10`。OR 过滤悬空 ID 和重复项后，若第一名和第六名分数均有限、第六名大于零且第一名至少是它的 1.75 倍，首轮只留前 5 条，否则最多留 10 条。`or_budget` 记录决策，评测写入 `runs/or_adaptive/`。该规则按 CMRC2018 单跳段落召回选取，可能丢失多跳证据，也会影响无裁判时的首轮列表。批量裁判的请求数未必下降。默认仍用 `ladder`。
+
 先跑阶梯。`or`、`rrf` 和 `tri` 独立使用首轮上限 K（默认 10）。阶梯只命中一条时，其他来源仍可补足 K 条，裁判的调用量可能增加。候选不足时只返回有效结果，审计中的 `budget` 表示上限。
 `or` 将 jieba 词项用显式 OR 连接，取前 `max(100, K)` 条，过滤悬空 ID，按首次出现去重后取前 K 条。
 `rrf` 将阶梯预算内的排名和 OR 前 `max(100, K)` 名按文档 ID 融合，每路贡献 `1 / (60 + 名次)`，名次从 1 开始，同分按 ID 升序。

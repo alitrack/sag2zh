@@ -576,8 +576,10 @@ def retrieval_mode():
     mode = os.environ.get("SAG2ZH_RETRIEVAL", "ladder").strip().lower()
     if mode == "subquery":
         subquery_depth()
-    if mode not in ("ladder", "or", "rrf", "tri", "subquery"):
-        raise ValueError("SAG2ZH_RETRIEVAL must be ladder, or, rrf, tri, or subquery")
+    if mode == "or_adaptive" and INITIAL_TOP_K != 10:
+        raise ValueError("or_adaptive requires SAG2ZH_INITIAL_TOP_K=10")
+    if mode not in ("ladder", "or", "or_adaptive", "rrf", "tri", "subquery"):
+        raise ValueError("SAG2ZH_RETRIEVAL must be ladder, or, or_adaptive, rrf, tri, or subquery")
     return mode
 
 
@@ -611,7 +613,17 @@ def select_initial(con, question, hits, texts, audit, mode, limit,
                    original=[d for d, _ in first], other=[d for d, _ in other],
                    vector=vec, selected=[d for d, _ in selected])
         return selected
-    selected = other[:budget] if mode == "or" else fuse_initial(first, other, budget)
+    if mode == "or_adaptive":
+        if limit != 10:
+            raise ValueError("or_adaptive requires SAG2ZH_INITIAL_TOP_K=10")
+        # Calibrated only for single-hop questions. Compare after filtering.
+        if len(other) >= 6:
+            top, sixth = other[0][1], other[5][1]
+            if math.isfinite(top) and math.isfinite(sixth) and top >= 1.75 * sixth > 0:
+                budget = 5
+        audit.emit("or_budget", requested=limit, chosen=budget, threshold=1.75,
+                   available=len(other))
+    selected = other[:budget] if mode in ("or", "or_adaptive") else fuse_initial(first, other, budget)
     audit.emit("selection", mode=mode, query=query, budget=budget,
                original=[d for d, _ in first], other=[d for d, _ in other],
                selected=[d for d, _ in selected])
