@@ -137,9 +137,9 @@ SAG2ZH_RETRIEVAL=or python3 sag2zh.py search '供应商 合同 返利'
 SAG2ZH_RETRIEVAL=rrf python3 eval.py --quick --fresh
 ```
 
-三种词法模式都先跑阶梯，以有效命中数为首轮预算，上限 10 条。阶梯无命中时允许 OR 补至 10 条。
-`or` 将 jieba 词项用显式 OR 连接，检索前 100 条，按预算取前几条。
-`rrf` 将阶梯预算内的排名和 OR 前 100 名按文档 ID 融合，每路贡献 `1 / (60 + 名次)`，名次从 1 开始，同分按 ID 升序。
+先跑阶梯。`or`、`rrf` 和 `tri` 独立使用首轮上限 K（默认 10）。阶梯只命中一条时，其他来源仍可补足 K 条，裁判的调用量可能增加。候选不足时只返回有效结果，审计中的 `budget` 表示上限。
+`or` 将 jieba 词项用显式 OR 连接，取前 `max(100, K)` 条，过滤悬空 ID，按首次出现去重后取前 K 条。
+`rrf` 将阶梯预算内的排名和 OR 前 `max(100, K)` 名按文档 ID 融合，每路贡献 `1 / (60 + 名次)`，名次从 1 开始，同分按 ID 升序。
 融合只决定首轮选择。后续裁判同分时仍使用 BM25，双路命中优先取阶梯分值。
 审计中的 `selection` 记录两路 ID 和最终选择。评测续跑分别使用 `runs/`、`runs/or/`、`runs/rrf/`，更换语料或裁判请加 `--fresh`。
 
@@ -150,7 +150,7 @@ SAG2ZH_RETRIEVAL=rrf python3 eval.py --quick --fresh
 
 `SAG2ZH_RETRIEVAL=tri` 在 `rrf` 基础上加入第三路向量召回: 语料经
 `embed` 子命令嵌入并写入 TurboVec 4bit 量化索引(存放在索引目录内)，
-查询时嵌入问题向量,三路各取前 100 名做等权 RRF,预算与融合规则同上。
+查询时嵌入问题向量,阶梯取前 K 名，OR 和向量各取前 `max(100, K)` 名做等权 RRF,预算与融合规则同上。
 默认 `ladder` 模式**不引入任何 embedding 依赖**,仓库主线仍是
 embedding-free;向量路是显式开启的可选项。
 

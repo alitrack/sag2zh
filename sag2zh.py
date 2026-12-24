@@ -586,21 +586,26 @@ def select_initial(con, question, hits, texts, audit, mode, limit,
     if mode == "ladder":
         return hits
     first = hits[:limit]
-    budget = len(first) or limit
+    # Each source gets its own retrieval depth. A short ladder must not cap OR.
+    budget = limit
     query = " OR ".join(jieba_tokens(question))
     other = con.execute(
         "SELECT doc_id, score FROM tantivy_search_index('sag2zh', ?, top_k:=?)",
-        [query, 100]).fetchall() if query else []
+        [query, max(100, limit)]).fetchall() if query else []
     missing = [doc for doc, _ in other if doc not in texts]
     if missing:
         audit.emit("dangling", n=len(missing), ids=missing[:20])
-    other = [(doc, sc) for doc, sc in other if doc in texts]
+    unique = {}
+    for doc, sc in other:
+        if doc in texts:
+            unique.setdefault(doc, sc)
+    other = list(unique.items())
     if mode == "tri":
         if qvec is None:
             raise SystemExit(
                 "tri 模式需要查询向量: run_sag2 会经 EMB_BASE_URL 在线嵌入, "
                 "或由 eval 传入 SAG2ZH_QUERY_VECTORS 预计算向量")
-        vec = vector_search(con, qvec, tv_doc_ids, texts, audit)
+        vec = vector_search(con, qvec, tv_doc_ids, texts, audit, max(VECTOR_TOP_K, limit))
         selected = fuse_tri(first, other, vec, budget)
         audit.emit("selection", mode=mode, query=query, budget=budget,
                    original=[d for d, _ in first], other=[d for d, _ in other],
