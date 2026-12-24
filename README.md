@@ -318,6 +318,12 @@ tri 触库测试需要额外 `export TURBOVEC_EXT_PATH=...`(未设时自动 skip
 - 检索基础设施:duckdb + [duckdb-tantivy](https://github.com/alitrack/duckdb-tantivy)
   (中文分词 jieba-rs)、[jieba](https://github.com/fxsjy/jieba)(Python 侧)。
 
+## 中文地理多跳回归集
+
+`python make_zh_benchmark.py source.json new-directory` 从本地 SAG2ZH `docs` 重建 `dev.json` 和 `test.json`，忽略输入问题。每篇 `text` 须为唯一标题、换行和正文。输出目录必须不存在。脚本仅覆盖明确的「中华人民共和国某省下辖的地级市」及省会表述。两跳取省条目首句简称，三跳取省会首句别称或又称。过滤答案提前出现、首篇直接点名省会等情况。每侧都须有两种题型，数量不足或跨集标题、正文规范化后完全相同会报错。按省分组，干扰文档按标题散列分配。修改源库可能改变分组，比较时应固定输出摘要。
+
+每侧独立设置 `SAG2ZH_CORPUS`、`SAG2ZH_DF`、`SAG2ZH_INDEX_DIR` 和 `SAG2ZH_RUNS_DIR` 后分别建索引。这个小型回归集依赖标题关系，题目可能共用省份和答案，不能据此推断开放域问答效果。分集不检查近似改写或历史使用情况。语料许可由输入来源决定。
+
 ## License
 
 MIT,见 [LICENSE](LICENSE)。
