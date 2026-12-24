@@ -65,3 +65,49 @@ def test_run_gap(monkeypatch, failed):
     assert gen.call_count == 2
     if failed:
         assert baseline == out
+
+
+def test_options(monkeypatch):
+    monkeypatch.setenv('SAG2ZH_GAP_RESCUE', '1')
+    monkeypatch.setenv('SAG2ZH_GAP_BUDGET', 'adaptive')
+    assert S.gap_options(True) == (True, True)
+    with pytest.raises(ValueError):
+        S.gap_options(False)
+    monkeypatch.setenv('SAG2ZH_GAP_RESCUE', 'true')
+    with pytest.raises(ValueError):
+        S.gap_options(True)
+
+
+@pytest.mark.parametrize('query,limit', [('南京 人口', 2), ('南京 は 人口 调查', 2), ('南京 城市', 5)])
+def test_budget(monkeypatch, query, limit):
+    monkeypatch.setattr(S, 'generate_subquery', Mock(return_value=query))
+    con = Mock()
+    con.execute.return_value.fetchall.return_value = [(i, 1) for i in range(8)]
+    hits, _ = S.gap_hits(con, ('url', 'model'), '南京 人口 统计', [{'id': 9, 'text': '南京'}],
+                         '', set(range(8)), set(), Mock(), 1, adaptive=True)
+    assert len(hits) == limit
+
+
+@pytest.mark.parametrize('enabled,partial,fail', [(False, False, False), (True, True, False),
+                                                  (True, False, True), (True, False, False)])
+def test_rescue(monkeypatch, enabled, partial, fail):
+    for key, value in dict(RETRIEVAL='ladder', EXPAND_MODE='gap', GAP_RESCUE=str(int(enabled)),
+                           SUBQUERY_MODEL='test', SUBQUERY_BASE_URL='url', EVIDENCE_STOP='0').items():
+        monkeypatch.setenv('SAG2ZH_' + key, value)
+    con = Mock()
+    con.execute.return_value.fetchall.return_value = [(i, 1) for i in range(14)]
+    monkeypatch.setattr(S, 'connect_db', lambda: con)
+    monkeypatch.setattr(S, 'ladder_search', lambda *args: ([(0, 2), (1, 1)], []))
+    gen = Mock(side_effect=[S.InvalidResponse('bad')] if fail else ['南京 城市', '南京 人口'])
+    monkeypatch.setattr(S, 'generate_subquery', gen)
+    judge = Mock(batch=False)
+    judge.score.side_effect = [(None if partial else 0, '', None), (0, '', None)] + [(1, '1', None)] * 10
+    corpus = {'docs': [dict(id=i, text=str(i)) for i in range(14)]}
+    out = S.run_sag2('原题', 'id', corpus, {}, Mock(), judge)
+    if not enabled or partial:
+        gen.assert_not_called()
+        assert not out['new_candidates']
+    else:
+        assert gen.call_args_list[0].args[-2:] == ([], '')
+        assert out['new_candidates'] == (0 if fail else 10)
+        assert gen.call_count == (1 if fail else 2)

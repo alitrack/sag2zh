@@ -833,7 +833,17 @@ def gap_mode(mode):
     return True
 
 
-def gap_hits(con, config, question, frontier, previous, texts, seen, audit, hop):
+def gap_options(enabled):
+    rescue = os.getenv("SAG2ZH_GAP_RESCUE", "0").strip()
+    budget = os.getenv("SAG2ZH_GAP_BUDGET", "fixed").strip()
+    if rescue not in ("0", "1") or budget not in ("fixed", "adaptive"):
+        raise ValueError("expected SAG2ZH_GAP_RESCUE=0|1 and SAG2ZH_GAP_BUDGET=fixed|adaptive")
+    if not enabled and (rescue == "1" or budget == "adaptive"):
+        raise ValueError("gap options require SAG2ZH_EXPAND_MODE=gap")
+    return rescue == "1", budget == "adaptive"
+
+
+def gap_hits(con, config, question, frontier, previous, texts, seen, audit, hop, *, adaptive=False):
     seeds = [c["id"] for c in frontier]
     try:
         base, model = config
@@ -857,7 +867,15 @@ def gap_hits(con, config, question, frontier, previous, texts, seen, audit, hop)
     for did, score in rows:
         if did in texts and did not in seen:
             valid.setdefault(did, score)
-    picked = list(valid.items())[:min(5, EXPAND_MAX_NEW)]
+    limit = min(5, EXPAND_MAX_NEW)
+    if adaptive:
+        kana = re.compile("[ぁ-んァ-ン]")
+        drift = re.search("[一-龥]", question) and not kana.search(question) and kana.search(query)
+        subset = set(terms) < set(tokens(question))
+        if drift or subset:
+            limit = min(2, limit)
+        audit.emit("gap_budget", hop=hop, limit=limit, drift=bool(drift), subset=subset)
+    picked = list(valid.items())[:limit]
     audit.emit("gap_query", hop=hop, seeds=seeds, query=query, hits=list(valid),
                selected=[i for i, _ in picked], reason="ok" if picked else "no_new")
     return picked, query
@@ -963,6 +981,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
     n_docs = len(corpus["docs"])
     mode = retrieval_mode()
     gap = gap_mode(mode)
+    rescue, adaptive_gap = gap_options(gap)
     config = (os.getenv("SAG2ZH_SUBQUERY_BASE_URL", "").strip(),
               os.getenv("SAG2ZH_SUBQUERY_MODEL", "").strip())
     if gap and judge is not None and not all(config):
@@ -1049,7 +1068,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         seed_ids = list(frontier_ids)
         links = TitleLinks(texts) if use_titles else None
         sources = list(pool)
-        if not frontier_ids and links is None:
+        rescue_first = rescue and bool(scored) and all(c["jev"] == 0 for c in scored)
+        if not frontier_ids and links is None and not rescue_first:
             expansion_skipped = "no_evidence_seed"
             audit.emit("expand_skip", hop=0, reason="no_evidence_seed")
         expanded = set()
@@ -1077,13 +1097,17 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                 sources = [did for _, did in edges]
             else:
                 frontier = [pool[i] for i in frontier_ids if i not in expanded]
-                if not frontier:
+                rescuing = rescue_first and hop == 1
+                if not frontier and not rescuing:
                     expansion_skipped = "no_frontier"
                     audit.emit("expand_skip", hop=hop, reason="no_frontier")
                     break
                 expanded.update(i for i in frontier_ids)
                 q_tokens = jieba_tokens(question)
-                if os.environ.get("SAG2ZH_EXPAND_MODE", "").strip() == "entity":
+                if rescuing:
+                    audit.emit("gap_rescue", hop=hop, initial=len(scored))
+                    terms = []
+                elif os.environ.get("SAG2ZH_EXPAND_MODE", "").strip() == "entity":
                     terms = entity_expansion_terms(frontier, df, n_docs, q_tokens)
                 else:
                     terms = expansion_terms(q_tokens, frontier, df, n_docs)
@@ -1094,7 +1118,8 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
                 extra = []
                 if gap:
                     extra, previous = gap_hits(con, config, question, frontier, previous,
-                                               texts, seen, audit, hop)
+                                               texts, seen, audit, hop,
+                                               adaptive=adaptive_gap and bool(terms))
                 if not terms and not extra:
                     expansion_skipped = "no_terms"
                     audit.emit("expand_skip", hop=hop, reason="no_terms")
