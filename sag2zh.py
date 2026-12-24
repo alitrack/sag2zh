@@ -790,6 +790,41 @@ def run_subquery(question, qid, texts, audit, judge, initial, generate, lookup, 
                 expansion_skipped=reason, pool=pool, subquery_calls=calls)
 
 
+def title_options(enabled):
+    rank = os.environ.get("SAG2ZH_CHAIN_RANK", "0").strip()
+    budget = os.environ.get("SAG2ZH_TITLE_BUDGET", "full").strip()
+    if rank not in ("0", "1") or budget not in ("full", "adaptive"):
+        raise ValueError("expected SAG2ZH_CHAIN_RANK=0|1 and SAG2ZH_TITLE_BUDGET=full|adaptive")
+    if not enabled and (rank == "1" or budget == "adaptive"):
+        raise ValueError("chain ranking and title budgets require SAG2ZH_EXPAND_MODE=title")
+    return rank == "1", budget == "adaptive"
+
+
+def chain_order(ranked, pool):
+    """Keep JEV leader, follow the first retrieval hit, then backfill parents."""
+    if not ranked or any(c["jev"] is None for c in ranked):
+        return ranked
+    # Pool insertion order is retrieval order, followed by admission order.
+    current = next(iter(pool))
+    priority = [ranked[0]["id"], current]
+    for _ in range(EXPAND_ROUNDS):
+        children = [c for c in pool.values() if c.get("parent") == current]
+        if not children:
+            break
+        current = max(children, key=lambda c: c["jev"])["id"]
+        priority.append(current)
+    for candidate in ranked[:2]:
+        priority.append(candidate["id"])
+        # A parent is always from an earlier hop.
+        for _ in range(EXPAND_ROUNDS):
+            if "parent" not in candidate:
+                break
+            candidate = pool[candidate["parent"]]
+            priority.append(candidate["id"])
+    priority.extend(c["id"] for c in ranked)
+    return [pool[i] for i in dict.fromkeys(priority)]
+
+
 def title_mode(mode):
     if os.environ.get("SAG2ZH_EXPAND_MODE", "").strip() != "title":
         return False
@@ -890,6 +925,7 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
     n_docs = len(corpus["docs"])
     mode = retrieval_mode()
     use_titles = title_mode(mode)
+    chain_rank, adaptive_budget = title_options(use_titles)
     con = connect_db()
     if mode == "subquery":
         try:
@@ -978,7 +1014,13 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         for hop in range(1, EXPAND_ROUNDS + 1):
             new_list: list[dict]
             if links is not None:
-                edges = links.take(sources, seen, EXPAND_MAX_NEW)
+                limit = EXPAND_MAX_NEW
+                if adaptive_budget and hop == 2 and frontier_ids and all(
+                        c["jev"] is not None for c in pool.values()):
+                    limit = min(5, limit)
+                if adaptive_budget:
+                    audit.emit("title_budget", hop=hop, limit=limit)
+                edges = links.take(sources, seen, limit)
                 audit.emit("title_links", hop=hop, edges=edges)
                 if not edges:
                     expansion_skipped = "no_title_links"
@@ -1071,6 +1113,10 @@ def run_sag2(question: str, qid: str, corpus: dict, df: dict, audit: Audit,
         # 终排
         allc = list(pool.values())
         allc.sort(key=_rank_key)
+        if chain_rank:
+            original = [c["id"] for c in allc[:5]]
+            allc = chain_order(allc, pool)
+            audit.emit("chain_rank", original=original, selected=[c["id"] for c in allc[:5]])
         final5 = [c["id"] for c in allc[:5]]
         audit.emit("final", top5=final5,
                    ranked=[{"id": c["id"], "jev": c["jev"],
