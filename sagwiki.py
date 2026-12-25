@@ -1223,7 +1223,8 @@ def _checked_answer(question, passages, strict):
         return "引文未能核实，已暂缓展示答案。", {"status": "unverified", "items": checks}
     aliases = dict.fromkeys(c["ref"] for c in checks)
     return answer + " " + "".join(f"[{a}]" for a in aliases), {
-        "status": "located", "items": checks}
+        "status": "located", "items": checks,
+        "passages": {ref: passages[int(ref[1:]) - 1] for ref in aliases}}
 
 
 def ask_stream(kb_dir: str, question: str, k: int = 6, hybrid: bool = False,

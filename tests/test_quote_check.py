@@ -65,10 +65,12 @@ def test_ask(monkeypatch):
     result = wiki.ask(".", "问")
     assert result["answer"] == events[1]["delta"] == events[2]["answer"] == "乙 [c2]"
     assert result["quote_check"] == events[2]["quote_check"]
+    assert result["quote_check"]["passages"] == {"c2": "正文乙"}
     for q in ["隐藏", "假引文"]:
         data["refs"].append(dict(id=1, quote=q))
         result = wiki.ask(".", "问")
         assert result["quote_check"]["status"] == "unverified"
+        assert "passages" not in result["quote_check"]
         assert "乙" not in result["answer"] and "[c" not in result["answer"]
     data.update(answer="", refs=[])
     assert wiki.ask(".", "问")["quote_check"]["status"] == "insufficient"
