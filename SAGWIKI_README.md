@@ -21,8 +21,18 @@ Recall@5 0.967 已验证）。一个命令把任意文件夹变成可搜索的�
 ## 依赖
 - Python venv（uv 建）：`duckdb` + `requests`（**分词统一后 sagwiki 不再调用 python-jieba**
   ——见「分词统一」；`jieba` 仅 sag2zh 翻译管线仍用，`import sag_core` 链会加载它）
-- **duckdb-tantivy 扩展 v0.3.0 或 v0.4.x**（本地构建，未签名，`allow_unsigned_extensions` 加载）
-  - 源码：`~/ws/duckdb-tantivy`（v0.3.0 持久命名索引）
+- **duckdb-tantivy 扩展 v0.4.1+**（当前发版 **v0.7.0**；未签名，`allow_unsigned_extensions` 加载）
+  - 发版下载：[duckdb-tantivy v0.7.0 Release](https://github.com/alitrack/duckdb-tantivy/releases/tag/v0.7.0)
+    → 取对应平台资产（如 `tantivy-linux_amd64.duckdb_extension`），**改名为
+    `tantivy.duckdb_extension`** 再指向 `TANTIVY_EXT_PATH`（init 符号取自文件名，见下）
+    - v0.7.0 资产 sha256（与 GitHub Release 页面 digest 一致，`sha256sum` 核对）：
+      - `tantivy-linux_amd64.duckdb_extension` `83982a60b8465bf0c0434df13e57f4be12dc7064fccb2251d9ca812067672a77`
+      - `tantivy-osx_amd64.duckdb_extension` `312583d1883f6db47b5086042a48b20593391c2ca794c19d479ed7999991f857`
+      - `tantivy-osx_arm64.duckdb_extension` `63800885d54f4314720382f85ce2722afd4192d07014d5e1971952447d12b461`
+      - `tantivy-windows_amd64.duckdb_extension` `b45c8db2ad6b60af482ba78026c8ca56107228ae4e0480f5091c041b2df9a262`
+      - `tantivy-wasm_eh.duckdb_extension.wasm` `bf53e7027cce22e4e7adaed4f9ac891b9116076a73f1eda838a7a55cb8f09ac3`
+      - `tantivy-wasm_mvp.duckdb_extension.wasm` `c44096b8495bc76a002a22bdeca479678706e245ad43740120960f17f560e47b`
+  - 源码：`https://github.com/alitrack/duckdb-tantivy`（tag `v0.7.0`）
   - **v0.4.1+ 改了 CJK 查询语义**：无空格中文串会被预切成 `(t1 OR t2 ...)`，v0.3.0 是 phrase。
     本仓库的 L0 现在用 jieba token 空格连接（token-AND），两个版本语义一致；
     不要用原文直传测试（v0.4.3 会 OR 命中全库、回退阶梯失效）。
@@ -94,7 +104,7 @@ chunk_id 稳定（emb 向量/审计引用不失效），terms df 同步增量重
 已知边界：增量后 BM25 分数与全量重建存在 **tombstone 统计残留级偏差**（实测
 ~4%：tantivy 合并清掉死文档前 fieldnorm 统计含 tombstone；排序语义等价），
 需要逐位精确分数时 `--full`。全量重建遇到增量残留目录被扩展守卫拒绝时，会
-删除自有索引目录后重试一次（扩展 v0.6.0-dev 起守卫已认 `.del` 墓碑文件，该
+删除自有索引目录后重试一次（扩展 v0.6.0 起守卫已认 `.del` 墓碑文件，该
 兜底主要服务旧版扩展二进制）。
 
 ## 分词统一（P1，2026-12-23）

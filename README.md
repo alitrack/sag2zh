@@ -71,8 +71,12 @@ eval.py [--quick]
 
 ## 快速开始
 
-依赖:Python ≥ 3.10,`pip install duckdb jieba requests`;一个本地构建好的
-[tantivy](https://github.com/duckdb/duckdb-tantivy) 扩展(`tantivy.duckdb_extension`)。
+依赖:Python ≥ 3.10,`pip install duckdb jieba requests`;一个
+[tantivy](https://github.com/duckdb/duckdb-tantivy) 扩展(`tantivy.duckdb_extension`)——
+从 [v0.7.0 Release](https://github.com/alitrack/duckdb-tantivy/releases/tag/v0.7.0)
+下载对应平台资产并**改名为 `tantivy.duckdb_extension`**(DuckDB 的 C-API init
+符号取自文件名;原名 `tantivy-linux_amd64.duckdb_extension` 加载会报
+`tantivy-linux_amd64_init_c_api: undefined symbol`),或从源码构建。
 
 ```bash
 cd sag2zh-release
@@ -101,7 +105,7 @@ python3 eval.py --quick    # 只跑第一题 C1(端到端冒烟)
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `TANTIVY_EXT_PATH` | 无(必设) | 本地构建的 `tantivy.duckdb_extension` 路径 |
+| `TANTIVY_EXT_PATH` | 无(必设) | `tantivy.duckdb_extension` 路径(Release 资产下载后需改名为该名) |
 | `JUDGE_BASE_URL` | 空 | OpenAI 兼容 base(如 `http://host:port/v1`);空→裁判不可用,search 返回首轮检索结果 |
 | `JUDGE_MODEL` | 空 | 裁判模型名;空→同上 |
 | `JUDGE_MAX_TOKENS` | `64` | 裁判 `max_tokens`;reasoning 模型会先吃 reasoning token,8 会返回空 content |
