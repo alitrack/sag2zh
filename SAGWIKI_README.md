@@ -1,5 +1,11 @@
 # sagwiki — 本地知识库引擎（SAG-Wiki 复刻，DuckDB + tantivy，零 embedding）
 
+## 可选的问答引文定位
+
+启动 `serve` 或运行 `ask` 前设置 `SAGWIKI_VERIFY_QUOTES=1`，取消变量即可恢复原行为。答案端点须支持 `response_format=json_object` 和 `finish_reason=stop`。校验模式只发送问题与编号正文，每段最多取前 1500 个字符。`quote_check.clipped_refs` 列出裁短的段落。SSE 先发 `references`，再等待完整响应，校验后一次发送答案。空检索直接完成。模型输出截断或格式错误会报错。
+
+`/ask` 的 JSON 和 SSE 的 `complete` 都提供 `quote_check`。`citations` 仍列出全部检索候选。`items` 保留原编号 `id` 和连续引文 `quote`，按 `ref` 关联实际段落。原段能找到原文就保留（`matched`），原段不匹配且仅一个其他段落命中才纠正（`relocated`）。原段不匹配且多段命中（`ambiguous`）或无命中（`missing`）时暂缓展示整条答案（`unverified`）。缺证空答标记 `insufficient`。`located` 只表示所给引文均能定位，无法保证每个结论都有引文支持，也无法判定同文异义或主体归属。
+
 对标 SAG-Wiki（Zleap）的产品形态，引擎内核来自 **sag2zh**（SAG2 多跳检索中文 PoC，
 Recall@5 0.967 已验证）。一个命令把任意文件夹变成可搜索的知识库，三种检索深度：
 
