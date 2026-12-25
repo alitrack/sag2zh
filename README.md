@@ -73,7 +73,7 @@ eval.py [--quick]
 
 依赖:Python ≥ 3.10,`pip install duckdb jieba requests`;一个
 [tantivy](https://github.com/duckdb/duckdb-tantivy) 扩展(`tantivy.duckdb_extension`)——
-从 [v0.7.0 Release](https://github.com/alitrack/duckdb-tantivy/releases/tag/v0.7.0)
+从 [v0.8.0 Release](https://github.com/alitrack/duckdb-tantivy/releases/tag/v0.8.0)
 下载对应平台资产并**改名为 `tantivy.duckdb_extension`**(DuckDB 的 C-API init
 符号取自文件名;原名 `tantivy-linux_amd64.duckdb_extension` 加载会报
 `tantivy-linux_amd64_init_c_api: undefined symbol`),或从源码构建。

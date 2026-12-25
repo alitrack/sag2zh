@@ -27,18 +27,22 @@ Recall@5 0.967 已验证）。一个命令把任意文件夹变成可搜索的�
 ## 依赖
 - Python venv（uv 建）：`duckdb` + `requests`（**分词统一后 sagwiki 不再调用 python-jieba**
   ——见「分词统一」；`jieba` 仅 sag2zh 翻译管线仍用，`import sag_core` 链会加载它）
-- **duckdb-tantivy 扩展 v0.4.1+**（当前发版 **v0.7.0**；未签名，`allow_unsigned_extensions` 加载）
-  - 发版下载：[duckdb-tantivy v0.7.0 Release](https://github.com/alitrack/duckdb-tantivy/releases/tag/v0.7.0)
+- **duckdb-tantivy 扩展 v0.4.1+**（当前发版 **v0.8.0**；未签名，`allow_unsigned_extensions` 加载）
+  - 发版下载：[duckdb-tantivy v0.8.0 Release](https://github.com/alitrack/duckdb-tantivy/releases/tag/v0.8.0)
     → 取对应平台资产（如 `tantivy-linux_amd64.duckdb_extension`），**改名为
     `tantivy.duckdb_extension`** 再指向 `TANTIVY_EXT_PATH`（init 符号取自文件名，见下）
-    - v0.7.0 资产 sha256（与 GitHub Release 页面 digest 一致，`sha256sum` 核对）：
-      - `tantivy-linux_amd64.duckdb_extension` `83982a60b8465bf0c0434df13e57f4be12dc7064fccb2251d9ca812067672a77`
-      - `tantivy-osx_amd64.duckdb_extension` `312583d1883f6db47b5086042a48b20593391c2ca794c19d479ed7999991f857`
-      - `tantivy-osx_arm64.duckdb_extension` `63800885d54f4314720382f85ce2722afd4192d07014d5e1971952447d12b461`
-      - `tantivy-windows_amd64.duckdb_extension` `b45c8db2ad6b60af482ba78026c8ca56107228ae4e0480f5091c041b2df9a262`
-      - `tantivy-wasm_eh.duckdb_extension.wasm` `bf53e7027cce22e4e7adaed4f9ac891b9116076a73f1eda838a7a55cb8f09ac3`
-      - `tantivy-wasm_mvp.duckdb_extension.wasm` `c44096b8495bc76a002a22bdeca479678706e245ad43740120960f17f560e47b`
-  - 源码：`https://github.com/alitrack/duckdb-tantivy`（tag `v0.7.0`）
+    - v0.8.0 资产 sha256（与 GitHub Release 页面 digest 一致，`sha256sum` 核对）：
+      - `tantivy-linux_amd64.duckdb_extension` `150f19d8890d5e190e2686abedf0a89f1007d2af5ade748ee54a253fdd1009da`
+      - `tantivy-osx_amd64.duckdb_extension` `aceb463db3119e264ca3cfd0db55e432955e8fc9e6bd81fc0462af02ff712636`
+      - `tantivy-osx_arm64.duckdb_extension` `b6491281f8cfc41df0ec82cd8e7ad7ab2fa18bcf1be0953be1e61415d52db078`
+      - `tantivy-windows_amd64.duckdb_extension` `9bf7979da9f962f811b5de0ea3f7c1d3a54dda4892edbaa1c4ef5f6f2a63a4ac`
+      - `tantivy-wasm_eh.duckdb_extension.wasm` `20c1b1241098d270ab3f045e68820e3c49b6baa984342b3d0d4eacbe43e0a235`
+      - `tantivy-wasm_mvp.duckdb_extension.wasm` `7c29c9999293db6232593e68c74a5f8848c74b842cf5faa25406bdf8b3060a14`
+  - **v0.8.0 破坏性 SQL 变更**：`stem(word, language)` 改名 `tantivy_stem`（与 DuckDB `fts`
+    扩展共存，两种加载顺序都安全）；旧版本用 `stem`。sagwiki/sag2zh 自身不调用 stem，
+    无需迁移；自定义 SQL 宏/视图引用过 `stem(..., 'zh')` 的需迁移（迁移指南见
+    duckdb-tantivy README）。
+  - 源码：`https://github.com/alitrack/duckdb-tantivy`（tag `v0.8.0`）
   - **v0.4.1+ 改了 CJK 查询语义**：无空格中文串会被预切成 `(t1 OR t2 ...)`，v0.3.0 是 phrase。
     本仓库的 L0 现在用 jieba token 空格连接（token-AND），两个版本语义一致；
     不要用原文直传测试（v0.4.3 会 OR 命中全库、回退阶梯失效）。
