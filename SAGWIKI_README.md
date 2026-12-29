@@ -162,7 +162,9 @@ server——任意 MCP 客户端（Claude Desktop / Cursor / mcporter / 自研 a
 
 - **工具**：`sagwiki_health`（存活/规模探测）｜`sagwiki_search`（零模型快速
   检索）｜`sagwiki_deep`（SAG2 多跳深检索）｜`sagwiki_ask`（RAG 问答，答案带
-  `[cN]` 引用表）。
+  `[cN]` 引用表）｜`sagwiki_get`（会话内回读完整命中段）。
+- 同一 stdio 进程中调用 `sagwiki_search` 或 `sagwiki_deep`，取 `structuredContent.results` 里的 `evidence_id`，向 `sagwiki_get` 传 `{"evidence_id":"返回的 ID"}`。摘录最多 120 字符。回读的 `text` 保留抽取正文，`offset` 按抽取后的字符计算。`sha256` 对应段落 UTF-8 内容。旧协议客户端可从文本读取 ID。
+- 客户端为每个授权范围独占进程，权限变更时由客户端关闭进程，适配器无法自动感知撤权。最近 128 个命中缓存在内存中，重新初始化或退出会清空。回读返回检索时的快照。服务开启 `SAGWIKI_VERIFY_QUOTES=1` 后，问答附 `quote_check`，仅 `located` 可附被引正文。详见[证据回读约定](docs/mcp-evidence.md)。
 - **环境变量**：`SAGWIKI_URL`（默认 `http://127.0.0.1:8770`）、
   `SAGWIKI_TOKEN`（serve 鉴权时）。HTTP 直连不走环境代理。
 - **协议**：initialize 能力协商（tools）+ 版本回显（未知版本回 2025-06-18）；

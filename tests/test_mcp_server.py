@@ -2,7 +2,7 @@
 
 覆盖:
 - initialize 握手: 能力协商(tools)、serverInfo、协议版本回显/未知版本回最新;
-- tools/list: 4 工具 + inputSchema(search/ask 必填参数);
+- tools/list: 5 工具 + inputSchema(search/ask 必填参数);
 - tools/call 三条真实链路: search(零模型)/deep(裁判)/ask(作答端点) 全部
   打到真实 serve 进程;
 - 工具级失败 in-band isError(serve 不可达); 未知工具 -32602;
@@ -11,6 +11,7 @@
 
 MCP stdio 传输 = 换行分隔 JSON-RPC; 子进程驱动与 conftest 架构约束一致。
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -22,8 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-
-from conftest import HAS_EXT, EXT, free_port, run_cli, write_sagwiki_src
+from conftest import EXT, HAS_EXT, free_port, run_cli, write_sagwiki_src
 
 pytestmark = pytest.mark.skipif(not HAS_EXT,
                                 reason="TANTIVY_EXT_PATH 未设置或扩展不存在")
@@ -38,9 +38,13 @@ class _AskJSONHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        self.rfile.read(n)
+        body = json.loads(self.rfile.read(n))
         out = json.dumps({"choices": [{"message": {
             "content": "依据 [c1] 回答: SEED 记载 zorkmid。"}}]}).encode()
+        if body.get("response_format"):
+            reply = {"answer": "找到记录", "refs": [{"id": 1, "quote": "乌桕树"}]}
+            out = json.dumps({"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps(reply)}}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
@@ -55,6 +59,7 @@ class _AskJSONHandler(BaseHTTPRequestHandler):
 def kb(tmp_path):
     src = tmp_path / "src"
     write_sagwiki_src(src)
+    (src / "tail.md").write_text(TAIL, encoding="utf-8")
     kbd = tmp_path / "kb"
     r = run_cli("sagwiki.py", ["build", str(kbd), str(src)])
     assert r.returncode == 0, r.stderr
@@ -62,13 +67,14 @@ def kb(tmp_path):
 
 
 @pytest.fixture()
-def serve_env(kb):
+def serve_env(kb, request):
     ask_srv = ThreadingHTTPServer(("127.0.0.1", 0), _AskJSONHandler)
     threading.Thread(target=ask_srv.serve_forever, daemon=True).start()
     port = free_port()
     env = {**os.environ,
            "TANTIVY_EXT_PATH": EXT,
            "ASK_BASE_URL": f"http://127.0.0.1:{ask_srv.server_address[1]}/v1",
+           "SAGWIKI_VERIFY_QUOTES": getattr(request, "param", "0"),
            "ASK_MODEL": "fake-ask"}
     proc = subprocess.Popen(
         [PY, str(REPO / "sagwiki.py"), "serve", str(kb), "--port", str(port)],
@@ -79,7 +85,7 @@ def serve_env(kb):
             with urllib.request.urlopen(f"{base}/health", timeout=2) as resp:
                 if resp.status == 200:
                     break
-        except Exception:
+        except OSError:
             time.sleep(0.25)
     else:
         pytest.fail("serve 20s 内未启动")
@@ -128,7 +134,7 @@ def test_tools_list(serve_env):
     tools = rs[0]["result"]["tools"]
     names = {t["name"] for t in tools}
     assert names == {"sagwiki_health", "sagwiki_search", "sagwiki_deep",
-                     "sagwiki_ask"}
+                     "sagwiki_ask", "sagwiki_get"}
     for t in tools:
         assert t["inputSchema"]["type"] == "object"
     by = {t["name"]: t for t in tools}
@@ -152,6 +158,7 @@ def test_call_deep(serve_env):
         "name": "sagwiki_deep", "arguments": {"query": "SEED 记载", "k": 3}})])
     text = rs[0]["result"]["content"][0]["text"]
     assert rs[0]["result"]["isError"] is False
+    assert rs[0]["result"]["structuredContent"]["results"][0]["evidence_id"]
     assert "doc000" in text
 
 
@@ -218,3 +225,118 @@ def test_protocol_errors(serve_env):
 def test_ping_and_eof_exit(serve_env):
     rs = _mcp(serve_env, [_req(10, "ping")])
     assert rs[0]["result"] == {}
+
+TAIL = "无关前文。" * 100 + "目标凭证：乌桕树。"
+
+
+def test_snapshot(serve_env):
+    def request(name, **args):
+        return _req(1, "tools/call", {"name": name, "arguments": args})
+
+    with subprocess.Popen([PY, str(MCP)], env=serve_env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as proc:
+        timer = threading.Timer(60, proc.kill)
+        timer.daemon = True
+        timer.start()
+        def call(msg):
+            print(msg, file=proc.stdin, flush=True)
+            assert proc.stdout is not None
+            return json.loads(proc.stdout.readline())["result"]
+
+        call(_req(1, "initialize"))
+        r = call(request("sagwiki_search", query="乌桕树", k=1))
+        assert "乌桕树" in r["content"][0]["text"]
+        hit = r["structuredContent"]["results"][0]
+        assert hit["truncated"] and hit["length"] == 509
+        assert hit["excerpt"] == TAIL[-120:]
+        key = hit["evidence_id"]
+        get = request("sagwiki_get", evidence_id=key)
+        assert call(request("sagwiki_get", evidence_id=key, path="../x"))["isError"]
+        body = call(get)["structuredContent"]
+        assert body["text"] == TAIL and body["offset"] == 0
+        assert body["sha256"] == hashlib.sha256(TAIL.encode()).hexdigest()
+        assert _mcp(serve_env, [get])[0]["result"]["isError"]
+        call(_req(2, "initialize"))
+        assert call(get)["isError"]
+        timer.cancel()
+
+
+@pytest.mark.parametrize("serve_env", ["1"], indirect=True)
+def test_checked_receipt(serve_env):
+    replies = _mcp(serve_env, [_req(i, "tools/call", {"name": "sagwiki_ask",
+                   "arguments": {"question": q, "k": 1}})
+                   for i, q in enumerate(["乌桕树", "zorkmid", "zzqqmissing"])])
+    for reply, expected in zip(replies, ("located", "unverified", "insufficient"), strict=True):
+        result = reply["result"]
+        assert not result["isError"]
+        check = result["structuredContent"]["quote_check"]
+        assert check["status"] == expected and expected in result["content"][0]["text"]
+        if expected == "located":
+            assert check["passages"] == {"c1": TAIL}
+        else:
+            assert "passages" not in check
+
+def test_cache_boundaries(monkeypatch):
+    import sagwiki_mcp as adapter
+
+    monkeypatch.setattr(adapter, "_snapshots", adapter.OrderedDict())
+    rows = []
+    monkeypatch.setattr(adapter, "_http", lambda *_: {"results": rows})
+
+    def search(*texts):
+        rows[:] = [{"path": "demo.md", "offset": 2, "score": 1, "text": s} for s in texts]
+        return adapter._retrieve({"query": "词"})[1]["results"]
+
+    assert search() == []
+    fallback = search("前" * 120 + "尾")[0]
+    assert fallback["excerpt"] == "前" * 120 and fallback["truncated"]
+    first, second = search("词" + "a" * 4095, "没有命中")
+    assert first["excerpt"].startswith("词") and not second["truncated"]
+    assert search("x" * 119 + "词" + "y" * 200)[0]["excerpt"][59] == "词"
+    for _ in range(25):
+        search(*(["词"] * 5))
+    assert len(adapter._snapshots) == 128
+    with pytest.raises(ValueError, match="4096"):
+        search("a", "b" * 4097)
+    assert adapter._tool_get({"evidence_id": first["evidence_id"]})[1]["length"] == 4096
+    search("more")
+    with pytest.raises(ValueError, match="过期"):
+        adapter._tool_get({"evidence_id": first["evidence_id"]})
+    assert adapter._tool_get({"evidence_id": second["evidence_id"]})[1]["text"] == "没有命中"
+
+
+@pytest.mark.parametrize("status", ["located", "unverified", "insufficient", "unknown"])
+def test_reject_extra_passages(monkeypatch, status):
+    import sagwiki_mcp as adapter
+
+    bad = {"status": status, "items": [{"ref": "c1", "quote": "ok"}],
+           "passages": {"c1": "ok", "c2": "private"}}
+    monkeypatch.setattr(adapter, "_http", lambda *_: {
+        "answer": "ok", "quote_check": bad,
+        "citations": [{"n": 1, "ref": "c1", "path": "p", "offset": 0}]})
+    with pytest.raises(ValueError):
+        adapter._tool_ask({"question": "q"})
+
+
+@pytest.mark.parametrize("quote,body", [(" ", "a b"), ("abc", ["abc"]), ("abc", "def")])
+def test_reject_invalid_span(monkeypatch, quote, body):
+    import sagwiki_mcp as adapter
+
+    check = {"status": "located", "items": [{"ref": "c1", "quote": quote}],
+             "passages": {"c1": body}}
+    monkeypatch.setattr(adapter, "_http", lambda *_: {
+        "answer": "ok", "quote_check": check,
+        "citations": [{"n": 1, "ref": "c1", "path": "p", "offset": 0}]})
+    with pytest.raises(ValueError, match="引文与段落不符"):
+        adapter._tool_ask({"question": "q"})
+
+
+def test_legacy_and_incomplete_receipt(monkeypatch):
+    import sagwiki_mcp as adapter
+
+    response = {"answer": "ok", "citations": [{"n": 1, "path": "p", "offset": 0}]}
+    monkeypatch.setattr(adapter, "_http", lambda *_: response)
+    assert adapter._tool_ask({"question": "q"})[1] == response
+    response["quote_check"] = {"status": "located", "items": [{"ref": "c1", "quote": "ok"}]}
+    with pytest.raises(ValueError, match="编号"):
+        adapter._tool_ask({"question": "q"})
