@@ -15,22 +15,26 @@ MCP stdio 传输 = 换行分隔的 JSON-RPC 2.0; 关闭 stdin(EOF)即退出。
                "env": {"SAGWIKI_URL": "http://127.0.0.1:8770"}}}
 
 工具:
+  sagwiki_get     按会话 ID 回读命中段落
   sagwiki_health  存活/版本探测(无模型)
   sagwiki_search  快速 BM25 检索(零模型, 毫秒级), 返回 path@offset + 摘录
   sagwiki_deep    SAG2 多跳深检索(JEV 裁判), 返回结果 + 裁判摘要
   sagwiki_ask     RAG 问答(LLM 作答), 返回答案 + [cN] 引用表
 """
 
+import hashlib
 import json
 import os
+import secrets
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 
 SAGWIKI_URL = os.environ.get("SAGWIKI_URL", "http://127.0.0.1:8770").strip("/")
 SAGWIKI_TOKEN = os.environ.get("SAGWIKI_TOKEN", "").strip()
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # 协议版本协商: 客户端请求的版本在支持集内则回显, 否则回最新支持版。
 # 维护注: MCP 出新协议版本时需人工同步本表(review 备注, 防静默陈旧)。
@@ -43,7 +47,16 @@ _TIMEOUT_SEARCH = 30
 _TIMEOUT_DEEP = 300
 _TIMEOUT_ASK = 300
 
+_snapshots = OrderedDict()
+
 TOOLS = [
+    {
+        "name": "sagwiki_get",
+        "description": "用同会话 search/deep 的 evidence_id 回读命中时完整抽取段，偏移基于抽取正文。",
+        "inputSchema": {"type": "object", "additionalProperties": False,
+                        "properties": {"evidence_id": {"type": "string"}},
+                        "required": ["evidence_id"]},
+    },
     {
         "name": "sagwiki_health",
         "description": "探测 sagwiki serve 存活状态与库规模(不调用任何模型)。",
@@ -110,9 +123,14 @@ def _http(path: str, timeout: int) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def _clip(s: str, n: int = 120) -> str:
-    s = " ".join(s.split())
-    return s if len(s) <= n else s[:n] + "…"
+def _tool_get(args):
+    if not isinstance(args, dict) or set(args) != {"evidence_id"}:
+        raise ValueError("仅接受 evidence_id")
+    key = args["evidence_id"]
+    if not isinstance(key, str) or key not in _snapshots:
+        raise ValueError("证据 ID 无效或已过期，请在当前会话重新检索")
+    data = _snapshots[key]
+    return json.dumps(data, ensure_ascii=False), data
 
 
 def _tool_health(_args) -> str:
@@ -121,49 +139,91 @@ def _tool_health(_args) -> str:
             f"index_mode={h.get('index_mode')} built_at={h.get('built_at')}")
 
 
-def _tool_search(args) -> str:
-    q = urllib.parse.quote(args["query"])
+def _retrieve(args, deep=False):
+    query = args["query"]
     k = max(1, min(20, int(args.get("k", 5) or 5)))
-    r = _http(f"/search?q={q}&k={k}", _TIMEOUT_SEARCH)
-    mode = r.get("mode", "")
-    lines = [f"[{mode}] hits={len(r.get('results', []))}"]
-    for i, h in enumerate(r.get("results", []), 1):
-        lines.append(f"{i}. {h['path']}@{h['offset']} score={h.get('score'):.3f} "
-                     f"{_clip(h.get('text', ''))}")
-    return "\n".join(lines) if len(lines) > 1 else f"[{mode}] 0 hits"
+    endpoint = "/deep" if deep else "/search"
+    r = _http(f"{endpoint}?q={urllib.parse.quote(query)}&k={k}",
+              _TIMEOUT_DEEP if deep else _TIMEOUT_SEARCH)
+    rows = r["results"]
+    if len(rows) > k:
+        raise ValueError("上游返回条数超出请求范围")
+    summary = {"mode": r.get("mode", ""), "results": []}
+    header = f"[{summary['mode']}] hits={len(rows)}"
+    if deep:
+        j = r.get("judge") or {}
+        summary.update(degraded=r.get("degraded"), expansion_rounds=r.get("expansion_rounds"))
+        header += (f" degraded={r.get('degraded')} expansion_rounds={r.get('expansion_rounds')} "
+                   f"judge_calls={j.get('calls', '-')}/err={j.get('errors', '-')}")
+    lines = [header]
+    pending = {}
+    for i, row in enumerate(rows, 1):
+        text = row["text"]
+        if not isinstance(text, str) or len(text) > 4096:
+            raise ValueError("无效证据或单段超过 4096 字符，整批拒收")
+        pos = text.find(query)
+        start = max(0, min(pos - max(0, 120 - len(query)) // 2, len(text) - 120))
+        excerpt = text[start:start + 120]
+        key = secrets.token_urlsafe(24)
+        loc = {"evidence_id": key, "path": row["path"], "offset": row["offset"],
+               "offset_basis": "extracted_text", "length": len(text)}
+        pending[key] = {**loc, "text": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}
+        metrics = {f: row[f] for f in ("score", "jev", "bm25", "hop") if f in row}
+        clipped = len(text) > len(excerpt)
+        summary["results"].append({**loc, **metrics, "excerpt": excerpt,
+                                   "excerpt_start": start, "truncated": clipped})
+        score = f"jev={row.get('jev')}" if deep else f"score={row['score']:.3f}"
+        flag = "[截短] " if clipped else ""
+        lines.append(f"{i}. {row['path']}@{row['offset']} {score} evidence_id={key} {flag}{excerpt}")
+    _snapshots.update(pending)
+    while len(_snapshots) > 128:
+        _snapshots.popitem(last=False)
+    return "\n".join(lines), summary
 
 
-def _tool_deep(args) -> str:
-    q = urllib.parse.quote(args["query"])
-    k = max(1, min(20, int(args.get("k", 5) or 5)))
-    r = _http(f"/deep?q={q}&k={k}", _TIMEOUT_DEEP)
-    j = r.get("judge") or {}
-    lines = [f"[{r.get('mode', '')}] degraded={r.get('degraded')} "
-             f"expansion_rounds={r.get('expansion_rounds')} "
-             f"judge_calls={j.get('calls', '-')}/err={j.get('errors', '-')}"]
-    for i, h in enumerate(r.get("results", []), 1):
-        jev = h.get("jev")
-        jev_s = f"jev={jev}" if jev is not None else "jev=None"
-        lines.append(f"{i}. {h['path']}@{h['offset']} {jev_s} {_clip(h.get('text', ''))}")
-    return "\n".join(lines) if len(lines) > 1 else f"[{r.get('mode', '')}] 0 results"
+def _tool_deep(args):
+    return _retrieve(args, deep=True)
 
 
-def _tool_ask(args) -> str:
+def _tool_ask(args):
     q = urllib.parse.quote(args["question"])
     k = max(1, min(12, int(args.get("k", 6) or 6)))
     r = _http(f"/ask?q={q}&k={k}", _TIMEOUT_ASK)
     lines = [r.get("answer", "")]
     cites = r.get("citations") or []
     if cites:
-        lines.append("引用:")
+        lines.append("候选引用:")
         for c in cites:
             lines.append(f"  [c{c.get('n')}] {c['path']}@{c['offset']}")
-    return "\n".join(lines)
+    data = {"answer": r["answer"], "citations": cites}
+    if "quote_check" in r:
+        check = r["quote_check"]
+        status = check["status"]
+        if status == "located":
+            refs = {item["ref"] for item in check["items"]}
+            if (not refs or any(not isinstance(ref, str) or not ref for ref in refs)
+                    or not refs <= {c.get("ref") for c in cites}):
+                raise ValueError("引文编号无效")
+            if "passages" in check:
+                passages = check["passages"]
+                if not isinstance(passages, dict) or set(passages) != refs:
+                    raise ValueError("回执段落与引用编号不符")
+                for item in check["items"]:
+                    quote, body = item["quote"], passages[item["ref"]]
+                    if (not isinstance(quote, str) or not quote.strip()
+                            or not isinstance(body, str) or quote not in body):
+                        raise ValueError("引文与段落不符")
+        elif status not in ("unverified", "insufficient") or "passages" in check:
+            raise ValueError("引文状态或段落无效")
+        data["quote_check"] = check
+        lines.append("quote_check=" + json.dumps(check, ensure_ascii=False))
+    return "\n".join(lines), data
 
 
 _TOOL_FUNCS = {
+    "sagwiki_get": _tool_get,
     "sagwiki_health": _tool_health,
-    "sagwiki_search": _tool_search,
+    "sagwiki_search": _retrieve,
     "sagwiki_deep": _tool_deep,
     "sagwiki_ask": _tool_ask,
 }
@@ -189,6 +249,7 @@ def _handle(msg) -> dict | None:
     if not isinstance(params, dict):
         params = {}   # 非法 params(list/str)一律当空对象, 不让 .get 裸抛
     if method == "initialize":
+        _snapshots.clear()
         ver = params.get("protocolVersion", "")
         return _result(msg_id, {
             "protocolVersion": ver if ver in KNOWN_VERSIONS else KNOWN_VERSIONS[-1],
@@ -196,7 +257,7 @@ def _handle(msg) -> dict | None:
             "serverInfo": {"name": "sagwiki", "title": "sagwiki 本地知识库",
                            "version": VERSION},
             "instructions": "本地知识库(DuckDB+tantivy)检索与问答: "
-                            "先 sagwiki_search 探库(毫秒级), 复合问题用 "
+                            "先 sagwiki_search 探库(毫秒级), 用 sagwiki_get 回读证据，复合问题用 "
                             "sagwiki_deep, 要答案用 sagwiki_ask(带可定位引用)。",
         })
     if method == "ping":
@@ -210,9 +271,12 @@ def _handle(msg) -> dict | None:
             return _error(msg_id, -32602, f"unknown tool: {name}")
         args = params.get("arguments") or {}
         try:
-            text = fn(args)
-            return _result(msg_id, {"content": [{"type": "text", "text": text}],
-                                    "isError": False})
+            output = fn(args)
+            text, data = output if isinstance(output, tuple) else (output, None)
+            result = {"content": [{"type": "text", "text": text}], "isError": False}
+            if data is not None:
+                result["structuredContent"] = data
+            return _result(msg_id, result)
         except urllib.error.URLError as e:
             reason = getattr(e, "reason", e)
             return _result(msg_id, {
