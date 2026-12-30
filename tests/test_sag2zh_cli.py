@@ -70,6 +70,17 @@ def test_l0_token_and_falls_through(tmp_path, built):
     assert any(x["level"] in ("L1", "L2", "L3", "L4") for x in ladders)
 
 
+def test_l2_reserves_each_slot_for_a_distinct_term(tmp_path, built):
+    # An absent term forces AND to miss. Only plumbum can reach docs 12–22.
+    r = run_cli("sag2zh.py", ["baseline", "SEED seed plumbum absentword"], env=built)
+    assert r.returncode == 0, r.stderr
+    levels = [x for x in audit_records(tmp_path / "runs") if x["stage"] == "ladder"]
+    assert levels[0]["hits"] == 0
+    assert levels[-1]["level"] == "L2"
+    assert levels[-1]["query"] == "seed plumbum"
+    assert set(levels[-1]["hit_ids"]) == {0, *range(12, 23)}
+
+
 # ---------------------------------------------------------------- 多跳管道
 def test_search_reports_no_expansion(tmp_path, built):
     # F9: 裁判全判 0/无种子时, CLI 显示 rounds=0, 不能只报 degraded=False
