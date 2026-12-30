@@ -459,10 +459,10 @@ def ladder_search(con, query: str, df: dict[str, int], n_docs: int,
         if hits:
             return hits, attempts
 
-    # L2: df>0 最稀有 top2, 各自单词查询合并
-    withdf = [t for t in (l1 or tokens)
+    # L2–L4 按不同词分配名额。稳定排序让同 DF 的词按首次出现顺序查询。
+    withdf = [t for t in dict.fromkeys(l1 or tokens)
               if len(t) > 1 and 0 < df.get(t, 0) < n_docs]
-    withdf.sort(key=lambda t: (df[t], tokens.index(t)))
+    withdf.sort(key=df.__getitem__)
     if len(withdf) >= 2:
         hits = level("L2", withdf[:2], multi=True)
         if hits:
